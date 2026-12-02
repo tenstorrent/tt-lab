@@ -21,18 +21,6 @@ namespace {
 
 constexpr size_t mxfp4_matvec_selected_max = 4;
 
-void require_integer(const GgufFile &file, std::string_view key, uint64_t expected) {
-    if (file.integer(key) != expected) {
-        throw std::runtime_error("unsupported " + std::string(key));
-    }
-}
-
-void require_number(const GgufFile &file, std::string_view key, double expected) {
-    if (file.number(key) != expected) {
-        throw std::runtime_error("unsupported " + std::string(key));
-    }
-}
-
 float dot(const float *a, const float *b, size_t n) {
     float result = 0.0f;
     for (size_t i = 0; i < n; ++i) {
@@ -62,40 +50,10 @@ bool write_all(int fd, const void *bytes, size_t count) {
 
 } // namespace
 
-GptOssModel::GptOssModel(const GgufFile &file, size_t token_capacity, std::string dump_directory, size_t batch_capacity)
-    : file_(file), layer_count_(0), token_capacity_(token_capacity), batch_capacity_(batch_capacity), dump_fd_(-1),
-      manifest_fd_(-1) {
-    if (file.string("general.architecture") != "gpt-oss") {
-        throw std::runtime_error("model architecture is not gpt-oss");
-    }
-    const uint64_t layer_count = file.integer("gpt-oss.block_count");
-    if (layer_count != 24 && layer_count != 36) {
-        throw std::runtime_error("only gpt-oss-20b and gpt-oss-120b are supported");
-    }
-    layer_count_ = size_t(layer_count);
-
-    require_integer(file, "gpt-oss.context_length", context_length);
-    require_integer(file, "gpt-oss.embedding_length", embedding_length);
-    require_integer(file, "gpt-oss.feed_forward_length", embedding_length);
-    require_integer(file, "gpt-oss.attention.head_count", query_heads);
-    require_integer(file, "gpt-oss.attention.head_count_kv", kv_heads);
-    require_integer(file, "gpt-oss.attention.key_length", head_size);
-    require_integer(file, "gpt-oss.attention.value_length", head_size);
-    require_integer(file, "gpt-oss.expert_used_count", experts_used);
-    require_integer(file, "gpt-oss.expert_feed_forward_length", expert_hidden_length);
-    require_integer(file, "gpt-oss.attention.sliding_window", sliding_window);
-    require_number(file, "gpt-oss.attention.layer_norm_rms_epsilon", norm_epsilon);
-    require_number(file, "gpt-oss.rope.freq_base", rope_base);
-    require_number(file, "gpt-oss.rope.scaling.factor", 32.0);
-    require_integer(file, "gpt-oss.rope.scaling.original_context_length", rope_original_context);
-    require_number(file, "gpt-oss.rope.scaling.yarn_beta_fast", rope_beta_fast);
-    require_number(file, "gpt-oss.rope.scaling.yarn_beta_slow", rope_beta_slow);
-
-    const uint64_t expert_count = file.integer("gpt-oss.expert_count");
-    if (expert_count != 32 && expert_count != expert_capacity) {
-        throw std::runtime_error("unsupported expert count");
-    }
-    expert_count_ = size_t(expert_count);
+GptOssModel::GptOssModel(const HfWeights &hf, size_t token_capacity, std::string dump_directory, size_t batch_capacity)
+    : hf_(hf), layer_count_(hf.config().layers), token_capacity_(token_capacity), batch_capacity_(batch_capacity),
+      expert_count_(hf.config().experts), dump_fd_(-1), manifest_fd_(-1) {
+    // read_hf_config has checked the checkpoint's shape and fixed values.
     if (token_capacity_ > context_length) {
         throw std::runtime_error("token capacity exceeds model context");
     }
@@ -117,9 +75,9 @@ GptOssModel::GptOssModel(const GgufFile &file, size_t token_capacity, std::strin
         }
     }
 
-    embeddings_ = require_tensor("token_embd.weight", tensor_q8_0, {embedding_length, vocabulary_size});
+    embeddings_ = require_tensor("token_embd.weight", tensor_bf16, {embedding_length, vocabulary_size});
     output_norm_ = require_tensor("output_norm.weight", tensor_f32, {embedding_length});
-    output_ = require_tensor("output.weight", tensor_q8_0, {embedding_length, vocabulary_size});
+    output_ = require_tensor("output.weight", tensor_bf16, {embedding_length, vocabulary_size});
 
     const float corr = float(head_size) *
                        std::log(float(rope_original_context) / (rope_beta_fast * 2.0f * std::numbers::pi_v<float>)) /
@@ -128,8 +86,9 @@ GptOssModel::GptOssModel(const GgufFile &file, size_t token_capacity, std::strin
         float(head_size) *
         std::log(float(rope_original_context) / (rope_beta_slow * 2.0f * std::numbers::pi_v<float>)) /
         (2.0f * std::log(rope_base));
-    const float low = std::max(0.0f, std::floor(corr));
-    const float high = std::min(float(head_size - 1), std::ceil(corr_slow));
+    // The correction range is not rounded to whole dimensions: rope_scaling.truncate is false in the checkpoints.
+    const float low = std::max(0.0f, corr);
+    const float high = std::min(float(head_size - 1), corr_slow);
     for (size_t pair = 0; pair < head_size / 2; ++pair) {
         const size_t dimension = pair * 2;
         const float theta_extrap = std::pow(rope_base, -float(dimension) / float(head_size));
@@ -144,28 +103,25 @@ GptOssModel::GptOssModel(const GgufFile &file, size_t token_capacity, std::strin
         layer.attention_norm = require_tensor(prefix + "attn_norm.weight", tensor_f32, {embedding_length});
         layer.post_attention_norm =
             require_tensor(prefix + "post_attention_norm.weight", tensor_f32, {embedding_length});
-        layer.query_weight = require_tensor(prefix + "attn_q.weight", tensor_q8_0, {embedding_length, query_width});
+        layer.query_weight = require_tensor(prefix + "attn_q.weight", tensor_bf16, {embedding_length, query_width});
         layer.query_bias = require_tensor(prefix + "attn_q.bias", tensor_f32, {query_width});
-        layer.key_weight = require_tensor(prefix + "attn_k.weight", tensor_q8_0, {embedding_length, kv_width});
+        layer.key_weight = require_tensor(prefix + "attn_k.weight", tensor_bf16, {embedding_length, kv_width});
         layer.key_bias = require_tensor(prefix + "attn_k.bias", tensor_f32, {kv_width});
-        layer.value_weight = require_tensor(prefix + "attn_v.weight", tensor_q8_0, {embedding_length, kv_width});
+        layer.value_weight = require_tensor(prefix + "attn_v.weight", tensor_bf16, {embedding_length, kv_width});
         layer.value_bias = require_tensor(prefix + "attn_v.bias", tensor_f32, {kv_width});
         layer.attention_output_weight =
-            require_tensor(prefix + "attn_output.weight", tensor_q8_0, {query_width, embedding_length});
+            require_tensor(prefix + "attn_output.weight", tensor_bf16, {query_width, embedding_length});
         layer.attention_output_bias = require_tensor(prefix + "attn_output.bias", tensor_f32, {embedding_length});
         layer.attention_sinks = require_tensor(prefix + "attn_sinks.weight", tensor_f32, {query_heads});
         layer.router_weight =
             require_tensor(prefix + "ffn_gate_inp.weight", tensor_f32, {embedding_length, expert_count_});
         layer.router_bias = require_tensor(prefix + "ffn_gate_inp.bias", tensor_f32, {expert_count_});
-        layer.gate_weight = require_tensor(prefix + "ffn_gate_exps.weight", tensor_mxfp4,
-                                           {embedding_length, expert_hidden_length, expert_count_});
+        layer.gate_weight = hf_.expert_matrix(prefix + "ffn_gate_exps.weight");
         layer.gate_bias =
             require_tensor(prefix + "ffn_gate_exps.bias", tensor_f32, {expert_hidden_length, expert_count_});
-        layer.up_weight = require_tensor(prefix + "ffn_up_exps.weight", tensor_mxfp4,
-                                         {embedding_length, expert_hidden_length, expert_count_});
+        layer.up_weight = hf_.expert_matrix(prefix + "ffn_up_exps.weight");
         layer.up_bias = require_tensor(prefix + "ffn_up_exps.bias", tensor_f32, {expert_hidden_length, expert_count_});
-        layer.down_weight = require_tensor(prefix + "ffn_down_exps.weight", tensor_mxfp4,
-                                           {expert_hidden_length, embedding_length, expert_count_});
+        layer.down_weight = hf_.expert_matrix(prefix + "ffn_down_exps.weight");
         layer.down_bias = require_tensor(prefix + "ffn_down_exps.bias", tensor_f32, {embedding_length, expert_count_});
         if (token_capacity_ > 0) {
             layer.key_cache.resize(token_capacity_ * kv_heads * head_size);
@@ -206,9 +162,9 @@ GptOssModel::~GptOssModel() {
     }
 }
 
-const GgufTensor *GptOssModel::require_tensor(const std::string &name, uint32_t type,
-                                              std::initializer_list<size_t> shape) const {
-    const GgufTensor *result = file_.tensor(name);
+const CpuTensor *GptOssModel::require_tensor(const std::string &name, uint32_t type,
+                                             std::initializer_list<size_t> shape) const {
+    const CpuTensor *result = type == tensor_f32 ? hf_.f32_tensor(name) : hf_.bf16_tensor(name);
     if (!result) {
         throw std::runtime_error("missing tensor " + name);
     }
@@ -323,14 +279,14 @@ void GptOssModel::moe(const Layer &layer, const float *input, float *output, siz
     std::fill(output, output + embedding_length, 0.0f);
     for (size_t selected = 0; selected < experts_used; ++selected) {
         const size_t expert = expert_indices_[selected];
-        matvec_add_mxfp4_2880(*layer.gate_weight, *layer.gate_bias, input, gate_.data(), expert);
-        matvec_add_mxfp4_2880(*layer.up_weight, *layer.up_bias, input, up_.data(), expert);
+        matvec_add_mxfp4_2880(layer.gate_weight, *layer.gate_bias, input, gate_.data(), expert);
+        matvec_add_mxfp4_2880(layer.up_weight, *layer.up_bias, input, up_.data(), expert);
         for (size_t i = 0; i < expert_hidden_length; ++i) {
             const float x = std::min(gate_[i], 7.0f);
             const float y = std::clamp(up_[i], -7.0f, 7.0f);
             hidden_[i] = (x / (1.0f + std::exp(-1.702f * x))) * (y + 1.0f);
         }
-        matvec_add_mxfp4_2880(*layer.down_weight, *layer.down_bias, hidden_.data(), down_.data(), expert);
+        matvec_add_mxfp4_2880(layer.down_weight, *layer.down_bias, hidden_.data(), down_.data(), expert);
         for (size_t i = 0; i < embedding_length; ++i) {
             output[i] += expert_weights_[selected] * down_[i];
         }
@@ -404,18 +360,17 @@ void GptOssModel::moe_batch(const Layer &layer, const float *input, float *outpu
         if (selected_count <= mxfp4_matvec_selected_max) {
             for (size_t s = 0; s < selected_count; ++s) {
                 const size_t position = selected_tokens[s];
-                matvec_add_mxfp4_2880(*layer.gate_weight, *layer.gate_bias, input + position * embedding_length,
+                matvec_add_mxfp4_2880(layer.gate_weight, *layer.gate_bias, input + position * embedding_length,
                                       gate_sequence_.data() + position * expert_hidden_length, expert);
-                matvec_add_mxfp4_2880(*layer.up_weight, *layer.up_bias, input + position * embedding_length,
+                matvec_add_mxfp4_2880(layer.up_weight, *layer.up_bias, input + position * embedding_length,
                                       up_sequence_.data() + position * expert_hidden_length, expert);
             }
         } else {
-            transpose_selected(*layer.gate_weight, input, selected_tokens, selected_count,
-                               matmul_input_transposed_.data());
-            matmul_add_mxfp4_selected_transposed(*layer.gate_weight, *layer.gate_bias, matmul_input_transposed_.data(),
+            transpose_selected(input, selected_tokens, selected_count, matmul_input_transposed_.data());
+            matmul_add_mxfp4_selected_transposed(layer.gate_weight, *layer.gate_bias, matmul_input_transposed_.data(),
                                                  selected_tokens, selected_count, gate_sequence_.data(),
                                                  gemm_workspace_.data(), expert);
-            matmul_add_mxfp4_selected_transposed(*layer.up_weight, *layer.up_bias, matmul_input_transposed_.data(),
+            matmul_add_mxfp4_selected_transposed(layer.up_weight, *layer.up_bias, matmul_input_transposed_.data(),
                                                  selected_tokens, selected_count, up_sequence_.data(),
                                                  gemm_workspace_.data(), expert);
         }
@@ -435,14 +390,14 @@ void GptOssModel::moe_batch(const Layer &layer, const float *input, float *outpu
         if (selected_count <= mxfp4_matvec_selected_max) {
             for (size_t s = 0; s < selected_count; ++s) {
                 const size_t position = selected_tokens[s];
-                matvec_add_mxfp4_2880(*layer.down_weight, *layer.down_bias,
+                matvec_add_mxfp4_2880(layer.down_weight, *layer.down_bias,
                                       hidden_sequence_.data() + position * expert_hidden_length,
                                       down_sequence_.data() + position * embedding_length, expert);
             }
         } else {
-            transpose_selected(*layer.down_weight, hidden_sequence_.data(), selected_tokens, selected_count,
+            transpose_selected(hidden_sequence_.data(), selected_tokens, selected_count,
                                matmul_input_transposed_.data());
-            matmul_add_mxfp4_selected_transposed(*layer.down_weight, *layer.down_bias, matmul_input_transposed_.data(),
+            matmul_add_mxfp4_selected_transposed(layer.down_weight, *layer.down_bias, matmul_input_transposed_.data(),
                                                  selected_tokens, selected_count, down_sequence_.data(),
                                                  gemm_workspace_.data(), expert);
         }
@@ -477,7 +432,7 @@ const float *GptOssModel::prefill(const int32_t *tokens, size_t count) {
             throw std::runtime_error("input token is out of range");
         }
         float *x = x_sequence_.data() + position * embedding_length;
-        load_token_embedding_q8_0(*embeddings_, size_t(token), x);
+        load_token_embedding(*embeddings_, size_t(token), x);
         dump(position, 0, "embedding", x, embedding_length);
     }
 
@@ -492,12 +447,12 @@ const float *GptOssModel::prefill(const int32_t *tokens, size_t count) {
             dump(position, i, "attention_norm", normalized, embedding_length);
         }
 
-        matmul_add_q8_0(*layer.query_weight, *layer.query_bias, normalized_sequence_.data(), count,
-                        query_sequence_.data(), gemm_workspace_.data(), matmul_input_transposed_.data());
-        matmul_add_q8_0(*layer.key_weight, *layer.key_bias, normalized_sequence_.data(), count, key_sequence_.data(),
-                        gemm_workspace_.data(), matmul_input_transposed_.data());
-        matmul_add_q8_0(*layer.value_weight, *layer.value_bias, normalized_sequence_.data(), count,
-                        value_sequence_.data(), gemm_workspace_.data(), matmul_input_transposed_.data());
+        matmul_add(*layer.query_weight, *layer.query_bias, normalized_sequence_.data(), count, query_sequence_.data(),
+                   gemm_workspace_.data(), matmul_input_transposed_.data());
+        matmul_add(*layer.key_weight, *layer.key_bias, normalized_sequence_.data(), count, key_sequence_.data(),
+                   gemm_workspace_.data(), matmul_input_transposed_.data());
+        matmul_add(*layer.value_weight, *layer.value_bias, normalized_sequence_.data(), count, value_sequence_.data(),
+                   gemm_workspace_.data(), matmul_input_transposed_.data());
 
         for (size_t position = 0; position < count; ++position) {
             float *query = query_sequence_.data() + position * query_width;
@@ -517,8 +472,8 @@ const float *GptOssModel::prefill(const int32_t *tokens, size_t count) {
             attention_from_cache(layer, i, position, query, attended);
         }
 
-        matmul_add_q8_0(*layer.attention_output_weight, *layer.attention_output_bias, attended_sequence_.data(), count,
-                        projected_sequence_.data(), gemm_workspace_.data(), matmul_input_transposed_.data());
+        matmul_add(*layer.attention_output_weight, *layer.attention_output_bias, attended_sequence_.data(), count,
+                   projected_sequence_.data(), gemm_workspace_.data(), matmul_input_transposed_.data());
 
         for (size_t position = 0; position < count; ++position) {
             const float *x = x_sequence_.data() + position * embedding_length;
@@ -549,7 +504,7 @@ const float *GptOssModel::prefill(const int32_t *tokens, size_t count) {
     const size_t last = count - 1;
     const float *x = x_sequence_.data() + last * embedding_length;
     rms_norm(x, *output_norm_, norm_epsilon, normalized_.data());
-    matvec_q8_0(*output_, normalized_.data(), logits_.data());
+    matvec(*output_, normalized_.data(), logits_.data());
     dump(last, layer_count_, "logits", logits_.data(), vocabulary_size);
     return logits_.data();
 }
@@ -564,16 +519,16 @@ const float *GptOssModel::forward(int32_t token, size_t position) {
     if (token < 0 || size_t(token) >= vocabulary_size) {
         throw std::runtime_error("input token is out of range");
     }
-    load_token_embedding_q8_0(*embeddings_, size_t(token), x_.data());
+    load_token_embedding(*embeddings_, size_t(token), x_.data());
     dump(position, 0, "embedding", x_.data(), embedding_length);
 
     for (size_t i = 0; i < layer_count_; ++i) {
         Layer &layer = layers_[i];
         rms_norm(x_.data(), *layer.attention_norm, norm_epsilon, normalized_.data());
         dump(position, i, "attention_norm", normalized_.data(), embedding_length);
-        matvec_add_q8_0(*layer.query_weight, *layer.query_bias, normalized_.data(), query_.data());
-        matvec_add_q8_0(*layer.key_weight, *layer.key_bias, normalized_.data(), key_.data());
-        matvec_add_q8_0(*layer.value_weight, *layer.value_bias, normalized_.data(), value_.data());
+        matvec_add(*layer.query_weight, *layer.query_bias, normalized_.data(), query_.data());
+        matvec_add(*layer.key_weight, *layer.key_bias, normalized_.data(), key_.data());
+        matvec_add(*layer.value_weight, *layer.value_bias, normalized_.data(), value_.data());
         apply_rope(query_.data(), query_heads, position);
         apply_rope(key_.data(), kv_heads, position);
         dump(position, i, "query", query_.data(), query_heads * head_size);
@@ -581,8 +536,7 @@ const float *GptOssModel::forward(int32_t token, size_t position) {
         dump(position, i, "value", value_.data(), kv_heads * head_size);
         store_kv(layer, position, key_.data(), value_.data());
         attention_from_cache(layer, i, position, query_.data(), attended_.data());
-        matvec_add_q8_0(*layer.attention_output_weight, *layer.attention_output_bias, attended_.data(),
-                        projected_.data());
+        matvec_add(*layer.attention_output_weight, *layer.attention_output_bias, attended_.data(), projected_.data());
         for (size_t j = 0; j < embedding_length; ++j) {
             residual_[j] = x_[j] + projected_[j];
         }
@@ -596,19 +550,20 @@ const float *GptOssModel::forward(int32_t token, size_t position) {
     }
 
     rms_norm(x_.data(), *output_norm_, norm_epsilon, normalized_.data());
-    matvec_q8_0(*output_, normalized_.data(), logits_.data());
+    matvec(*output_, normalized_.data(), logits_.data());
     dump(position, layer_count_, "logits", logits_.data(), vocabulary_size);
     return logits_.data();
 }
 
-int32_t GptOssModel::greedy(const float *logits) const {
-    const float *best = logits;
-    for (size_t i = 1; i < vocabulary_size; ++i) {
-        if (logits[i] > *best) {
-            best = logits + i;
-        }
+void GptOssModel::limit_layers(size_t count) {
+    if (count == 0 || count > layer_count_) {
+        throw std::runtime_error("layer limit out of range");
     }
-    return int32_t(best - logits);
+    layer_count_ = count;
+}
+
+int32_t GptOssModel::greedy(const float *logits) const {
+    return int32_t(first_argmax(logits, vocabulary_size));
 }
 
 void GptOssModel::dump(size_t position, size_t layer, std::string_view name, const float *values, size_t count) const {

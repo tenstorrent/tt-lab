@@ -3,7 +3,8 @@
 
 #pragma once
 
-#include "gguf.h"
+#include "hf.h"
+#include "tensor.h"
 
 #include <array>
 #include <cstddef>
@@ -16,7 +17,9 @@ class GptOssModel {
   public:
     static constexpr size_t context_length = 131072;
 
-    explicit GptOssModel(const GgufFile &file, size_t token_capacity = 0, std::string dump_directory = {},
+    // Weights read in place from a Hugging Face checkpoint: its BF16 matrices and MXFP4 experts, the rest widened to
+    // F32.
+    explicit GptOssModel(const HfWeights &hf, size_t token_capacity = 0, std::string dump_directory = {},
                          size_t batch_capacity = 0);
     ~GptOssModel();
     GptOssModel(const GptOssModel &) = delete;
@@ -28,6 +31,8 @@ class GptOssModel {
     // Advances the model by one token and returns logits for the following token.
     const float *forward(int32_t token, size_t position);
     int32_t greedy(const float *logits) const;
+    // Runs only the first `count` layers (as --debug-layers does on the device), then the output norm and LM head.
+    void limit_layers(size_t count);
 
   private:
     static constexpr size_t layer_capacity = 36;
@@ -50,33 +55,33 @@ class GptOssModel {
     static constexpr float rope_beta_slow = 1.0f;
 
     struct Layer {
-        const GgufTensor *attention_norm;
-        const GgufTensor *post_attention_norm;
-        const GgufTensor *query_weight;
-        const GgufTensor *query_bias;
-        const GgufTensor *key_weight;
-        const GgufTensor *key_bias;
-        const GgufTensor *value_weight;
-        const GgufTensor *value_bias;
-        const GgufTensor *attention_output_weight;
-        const GgufTensor *attention_output_bias;
-        const GgufTensor *attention_sinks;
-        const GgufTensor *router_weight;
-        const GgufTensor *router_bias;
-        const GgufTensor *gate_weight;
-        const GgufTensor *gate_bias;
-        const GgufTensor *up_weight;
-        const GgufTensor *up_bias;
-        const GgufTensor *down_weight;
-        const GgufTensor *down_bias;
+        const CpuTensor *attention_norm;
+        const CpuTensor *post_attention_norm;
+        const CpuTensor *query_weight;
+        const CpuTensor *query_bias;
+        const CpuTensor *key_weight;
+        const CpuTensor *key_bias;
+        const CpuTensor *value_weight;
+        const CpuTensor *value_bias;
+        const CpuTensor *attention_output_weight;
+        const CpuTensor *attention_output_bias;
+        const CpuTensor *attention_sinks;
+        const CpuTensor *router_weight;
+        const CpuTensor *router_bias;
+        Mxfp4Matrix gate_weight;
+        const CpuTensor *gate_bias;
+        Mxfp4Matrix up_weight;
+        const CpuTensor *up_bias;
+        Mxfp4Matrix down_weight;
+        const CpuTensor *down_bias;
         std::vector<float> key_cache;
         std::vector<float> value_cache;
     };
 
-    const GgufFile &file_;
-    const GgufTensor *embeddings_;
-    const GgufTensor *output_norm_;
-    const GgufTensor *output_;
+    const HfWeights &hf_;
+    const CpuTensor *embeddings_;
+    const CpuTensor *output_norm_;
+    const CpuTensor *output_;
     std::array<Layer, layer_capacity> layers_;
 
     size_t layer_count_;
@@ -127,7 +132,7 @@ class GptOssModel {
     std::array<float, expert_hidden_length> hidden_;
     std::array<float, embedding_length> down_;
 
-    const GgufTensor *require_tensor(const std::string &name, uint32_t type, std::initializer_list<size_t> shape) const;
+    const CpuTensor *require_tensor(const std::string &name, uint32_t type, std::initializer_list<size_t> shape) const;
     void apply_rope(float *vector, size_t heads, size_t position) const;
     void store_kv(Layer &layer, size_t position, const float *key, const float *value);
     void attention_from_cache(const Layer &layer, size_t layer_index, size_t position, const float *query,

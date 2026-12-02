@@ -12,6 +12,18 @@ def sfpu_mvmul_fold_body():
     sfpstore(a, 0)
     sfpstore(b, 2)
 
+# The fold above for the four Dst rows from row (with their replicas at row + 8).
+@sfpu(offsets=('row',))
+def sfpu_mvmul_fold_rows_body(row):
+    a = sfpload(row)
+    b = sfpload(row + 2)
+    c = sfpload(row + 8)
+    d = sfpload(row + 10)
+    a = sfpadd(a, c)
+    b = sfpadd(b, d)
+    sfpstore(a, row)
+    sfpstore(b, row + 2)
+
 @sfpu(bits=('scale_bits',), outputs={'acc0': 4, 'acc1': 5})
 def sfpu_moe_reduce_first_body(scale_bits):
     a = sfpload(0, fmt='bf16')
@@ -63,6 +75,16 @@ def sfpu_rope_coefficients_body():
     h = sfpload(262)
     return e, f, g, h
 
+# The query's coefficients carry the scores' 1/sqrt(64): the scaled products and sums round as the unscaled ones would.
+@sfpu(inputs={'e': 4, 'f': 5, 'g': 6, 'h': 7}, outputs={'e': 4, 'f': 5, 'g': 6, 'h': 7})
+def sfpu_rope_query_scale_body(e, f, g, h):
+    eighth = sfploadi(0x3E000000)
+    e = sfpmul(e, eighth)
+    f = sfpmul(f, eighth)
+    g = sfpmul(g, eighth)
+    h = sfpmul(h, eighth)
+    return e, f, g, h
+
 @sfpu(inputs={'e': 4, 'f': 5, 'g': 6, 'h': 7}, preserve=(4, 5, 6, 7))
 def sfpu_rope_body(e, f, g, h):
     a = sfpload(0)
@@ -101,94 +123,70 @@ def sfpu_squares_tail_body(acc0, acc1, test):
     out1 = sfpmad(b, b, acc1)
     return out0, out1
 
-@sfpu(outputs={'v0': 6, 'v1': 7})
-def sfpu_attention_load_value_body():
-    v0 = sfpload(32)
-    v1 = sfpload(34)
-    return v0, v1
-
-@sfpu(bits=('scale_bits',), outputs={'scale': 0})
-def sfpu_attention_scale_body(scale_bits):
-    scale = sfploadi(scale_bits)
-    return scale
-
-@sfpu(replay=True, inputs={'scale': 0, 'v0': 6, 'v1': 7}, preserve=(6, 7))
-def sfpu_attention_accumulate_body(scale, v0, v1):
-    # AddrMod1 advances Dst RWC by four rows; the caller resets it after its final head.
-    a = sfpload(0)
-    b = sfpload(2)
-    a = sfpmad(v0, scale, a)
-    b = sfpmad(v1, scale, b)
-    sfpstore(a, 0)
-    sfpstore(b, 2, addrmod=1)
-
-@sfpu(offsets=('key',), outputs={'k0': 6, 'k1': 7})
-def sfpu_attention_load_key_body(key):
-    # Each half reloads the key because the transpose clobbers all eight LRegs.
-    k0 = sfpload(key)
-    k1 = sfpload(key + 2)
-    return k0, k1
-
-@sfpu(templates=('query',), inputs={'k0': 6, 'k1': 7}, outputs={'sum': 4})
-def sfpu_attention_partial_sum_body(k0, k1):
-    q0 = sfpload(query, fmt='bf16')
-    q1 = sfpload(query + 2, fmt='bf16')
-    a = sfpmul(q0, k0)
-    q0 = sfpload(query + 4, fmt='bf16')
-    a = sfpmad(q1, k1, a)
-    b = sfpmul(q0, k0)
-    q1 = sfpload(query + 6, fmt='bf16')
-    b = sfpmad(q1, k1, b)
-    q0 = sfpload(query + 16, fmt='bf16')
-    q1 = sfpload(query + 18, fmt='bf16')
-    c = sfpmul(q0, k0)
-    q0 = sfpload(query + 20, fmt='bf16')
-    c = sfpmad(q1, k1, c)
-    d = sfpmul(q0, k0)
-    q1 = sfpload(query + 22, fmt='bf16')
-    d = sfpmad(q1, k1, d)
-    sum = attention_transpose_sum(a, b, c, d)
-    return sum
-
-@sfpu_helper()
-def attention_transpose_sum(a, b, c, d):
+# Attention output: four tiles' rows of four heads (Dst rows src, src + 8, src + 16, src + 24) become four heads' rows of
+# the four tiles (dst, dst + 4, dst + 8, dst + 12), each head scaled by its softmax reciprocal.
+@sfpu(templates=('src', 'dst'), bits=('r0', 'r1', 'r2', 'r3'))
+def sfpu_attention_output_body(r0, r1, r2, r3):
+    a = sfpload(src)
+    b = sfpload(src + 8)
+    c = sfpload(src + 16)
+    d = sfpload(src + 24)
     a, b, c, d = sfptransp(a, b, c, d)
-    ab = sfpadd(b, a)
-    cd = sfpadd(d, c)
-    sum = sfpadd(cd, ab)
-    return sum
+    sfpstore(sfpmul(a, sfploadi(r0)), dst)
+    sfpstore(sfpmul(b, sfploadi(r1)), dst + 4)
+    sfpstore(sfpmul(c, sfploadi(r2)), dst + 8)
+    sfpstore(sfpmul(d, sfploadi(r3)), dst + 12)
 
-@sfpu(templates=('query',), inputs={'k0': 6, 'k1': 7}, outputs={'sum': 4})
-def sfpu_attention_partial_sum_pair_body(k0, k1):
-    q0 = sfpload(query, fmt='bf16')
-    q1 = sfpload(query + 2, fmt='bf16')
-    a = sfpmul(q0, k0)
-    q0 = sfpload(query + 4, fmt='bf16')
-    a = sfpmad(q1, k1, a)
-    b = sfpmul(q0, k0)
-    q1 = sfpload(query + 6, fmt='bf16')
-    b = sfpmad(q1, k1, b)
-    # Duplicate heads, not reduction terms; retain the original tree in each subvector.
-    sum = attention_transpose_sum(a, b, a, b)
-    return sum
+# The running attention output (tiles' rows of four heads at Dst rows row, row + 8, row + 16, row + 24) times each
+# head's correction; SFPTRANSP turns the rows into one register per head and back.
+@sfpu(templates=('row',), bits=('a0', 'a1', 'a2', 'a3'))
+def sfpu_attention_rescale_body(a0, a1, a2, a3):
+    a = sfpload(row)
+    b = sfpload(row + 8)
+    c = sfpload(row + 16)
+    d = sfpload(row + 24)
+    a, b, c, d = sfptransp(a, b, c, d)
+    a = sfpmul(a, sfploadi(a0))
+    b = sfpmul(b, sfploadi(a1))
+    c = sfpmul(c, sfploadi(a2))
+    d = sfpmul(d, sfploadi(a3))
+    a, b, c, d = sfptransp(a, b, c, d)
+    sfpstore(a, row)
+    sfpstore(b, row + 8)
+    sfpstore(c, row + 16)
+    sfpstore(d, row + 24)
 
-@sfpu(offsets=('row',), inputs={'even': 5, 'odd': 4}, outputs={'even': 5, 'odd': 4})
-def sfpu_attention_store_scores_body(row, even, odd):
-    odd = sfpmuli(odd, 0x3E00) # 1/sqrt(64)
-    even = sfpmuli(even, 0x3E00)
-    sfpstore(even, row)
-    sfpstore(odd, row + 2)
-    return even, odd
+# Running score maxima of heads 0..3 (m0) and 4..7 (m1), one row per head, every lane its own column pair.
+@sfpu(outputs={'m0': 5, 'm1': 6})
+def sfpu_attention_max_start():
+    m0 = sfploadi(0xFF800000)
+    m1 = sfploadi(0xFF800000)
+    return m0, m1
 
-@sfpu(templates=('offset',), bits=('scale_bits',))
-def sfpu_attention_normalize_body(scale_bits):
-    scale = sfploadi(scale_bits)
-    a = sfpload(offset)
-    b = sfpload(offset + 2)
-    a = sfpmul(a, scale)
-    b = sfpmul(b, scale)
-    sfpstore(a, offset)
-    sfpstore(b, offset + 2)
+# The running maxima take in a block's scores (rows row..row + 7, one per head): even and odd columns of heads 0..3,
+# then of heads 4..7.
+@sfpu(offsets=('row',), inputs={'m0': 5, 'm1': 6}, outputs={'m0': 5, 'm1': 6})
+def sfpu_attention_max_block(row, m0, m1):
+    m0 = sfpmax(m0, sfpload(row))
+    m0 = sfpmax(m0, sfpload(row + 2))
+    m1 = sfpmax(m1, sfpload(row + 4))
+    m1 = sfpmax(m1, sfpload(row + 6))
+    return m0, m1
+
+# The maximum of each eight-lane subvector, in every lane.
+@sfpu_helper()
+def reduce_subvec_max(x):
+    t = sfpshft2(x, mode='rotate')
+    x = sfpmax(x, t)
+    t = sfpshft2(x, mode='rotate')
+    t = sfpshft2(t, mode='rotate')
+    x = sfpmax(x, t)
+    t = sfpshft2(x, mode='rotate')
+    t = sfpshft2(t, mode='rotate')
+    t = sfpshft2(t, mode='rotate')
+    t = sfpshft2(t, mode='rotate')
+    x = sfpmax(x, t)
+    return x
 
 # Sum each eight-lane subvector in the original rotate/add order.
 @sfpu_helper()
@@ -205,12 +203,6 @@ def reduce_subvec_sum(x):
     x = sfpadd(t, x)
     return x
 
-@sfpu(offsets=('row',), inputs={'sum': 4})
-def sfpu_attention_store_four_scores_body(sum, row):
-    sum = reduce_subvec_sum(sum)
-    sum = sfpmuli(sum, 0x3E00) # 1/sqrt(64)
-    sfpstore(sum, row)
-
 @sfpu(inputs={'acc0': 4, 'acc1': 5})
 def sfpu_squares_reduce_body(acc0, acc1):
     setrwc(dst=0)
@@ -223,55 +215,6 @@ def sfpu_squares_reduce_body(acc0, acc1):
     x = reduce_subvec_sum(x)
     sfpstore(x, 0)
 
-@sfpu_helper()
-def rotate_pair(x, y):
-    a = sfpshft2(x, mode='rotate')
-    b = sfpshft2(y, mode='rotate')
-    return a, b
-
-@sfpu_helper()
-def reduce_subvec_sum_pair(x, y):
-    a, b = rotate_pair(x, y)
-    x = sfpadd(a, x)
-    y = sfpadd(b, y)
-    a, b = rotate_pair(x, y)
-    a, b = rotate_pair(a, b)
-    x = sfpadd(a, x)
-    y = sfpadd(b, y)
-    a, b = rotate_pair(x, y)
-    a, b = rotate_pair(a, b)
-    a, b = rotate_pair(a, b)
-    a, b = rotate_pair(a, b)
-    x = sfpadd(a, x)
-    y = sfpadd(b, y)
-    return x, y
-
-@sfpu(inputs={'x': 4, 'y': 5}, outputs={'x': 4, 'y': 5})
-def sfpu_reduce_subvec_sum_pair_body(x, y):
-    x, y = reduce_subvec_sum_pair(x, y)
-    return x, y
-
-@sfpu()
-def sfpu_attention_zero_body():
-    sfpstore(ZERO, 0)
-    sfpstore(ZERO, 2)
-    sfpstore(ZERO, 4)
-    sfpstore(ZERO, 6)
-    sfpstore(ZERO, 8)
-    sfpstore(ZERO, 10)
-    sfpstore(ZERO, 12)
-    sfpstore(ZERO, 14)
-    sfpstore(ZERO, 16)
-    sfpstore(ZERO, 18)
-    sfpstore(ZERO, 20)
-    sfpstore(ZERO, 22)
-    sfpstore(ZERO, 24)
-    sfpstore(ZERO, 26)
-    sfpstore(ZERO, 28)
-    sfpstore(ZERO, 30)
-
-# Nonpositive x. The integer predicate preserves the existing cutoff at x <= -20.
-# Entry contracts declare which broadcasts are available in constant registers.
 @sfpu_helper()
 def exp_negative(x):
     result = ZERO
@@ -296,15 +239,147 @@ def exp_negative(x):
         result = sfpmul(scale, p)
     return result
 
+# P = exp(max(score - maximum, -88)) for a block's eight rows' even (score_off 0) or odd (2) columns, in place, each
+# lane's P added into d0 (rows 0..3, heads 0..3) or d1 (rows 4..7, heads 4..7) (sfpu_attention_sum_start). The exp: one
+# range reduction and a degree-3 minimax polynomial by Horner (c0 = c1 = 1, c2 BF16-exact; relative error below
+# 1.3e-4); at -88 the scale's exponent is 0, so the positions past the last (the lowest score) still get P = 0. SwiGLU
+# keeps exp_negative. The two halves' chains are interleaved, each hiding the other's dependency stalls; the RWC steps
+# eight rows, four through each store.
 @sfpu(templates=('score_off',), offsets=('maximum_row', 'row'), addrmods=('addrmod',),
-      constants={11: 0x3E2AAAAB, 12: 0x3D2AAAAB, 13: 0x3FB8AA3B, 14: 0x3F317218}, outputs={'result': 7})
-def sfpu_attention_exp_half(maximum_row, row):
+      constants={11: 0x3E2A97C9, 12: 0xC2B00000, 13: 0x3FB8AA3B, 14: 0x3F317218}, inputs={'d0': 5, 'd1': 6},
+      outputs={'d0': 5, 'd1': 6})
+def sfpu_attention_exp_pair(maximum_row, row, d0, d1):
     maximum_off = sub32(add32(maximum_row, score_off), row)
-    score = sfpload(score_off)
-    maximum = sfpload(maximum_off)
-    result = exp_negative(sfpadd(score, maximum, negate_b=True))
-    sfpstore(result, score_off, addrmod=addrmod)
-    return result
+    xa = sfpadd(sfpload(score_off), sfpload(maximum_off), negate_b=True)
+    xb = sfpadd(sfpload(score_off + 4), sfpload(add32(maximum_off, 4)), negate_b=True)
+    xa = sfpmax(xa, sfploadi(0xC2B00000))
+    xb = sfpmax(xb, sfploadi(0xC2B00000))
+    ra = sfpadd(sfpmul(xa, sfploadi(0x3FB8AA3B)), sfploadi(0x4B400000))
+    rb = sfpadd(sfpmul(xb, sfploadi(0x3FB8AA3B)), sfploadi(0x4B400000))
+    na = sfpadd(ra, sfploadi(0x4B400000), negate_b=True)
+    nb = sfpadd(rb, sfploadi(0x4B400000), negate_b=True)
+    xa = sfpmad(na, sfploadi(0x3F317218), xa, negate_product=True)
+    xb = sfpmad(nb, sfploadi(0x3F317218), xb, negate_product=True)
+    pa = sfpmad(xa, sfploadi(0x3E2A97C9), sfploadi(0x3F010000))
+    pb = sfpmad(xb, sfploadi(0x3E2A97C9), sfploadi(0x3F010000))
+    pa = sfpmad(pa, xa, sfploadi(0x3F800000))
+    pb = sfpmad(pb, xb, sfploadi(0x3F800000))
+    pa = sfpmad(pa, xa, sfploadi(0x3F800000))
+    pb = sfpmad(pb, xb, sfploadi(0x3F800000))
+    ra = sfpiadd(ra, 127)
+    rb = sfpiadd(rb, 127)
+    ra = sfpsetexp(ZERO, ra)
+    rb = sfpsetexp(ZERO, rb)
+    pa = sfpmul(ra, pa)
+    pb = sfpmul(rb, pb)
+    sfpstore(pa, score_off, addrmod=addrmod)
+    sfpstore(pb, score_off, addrmod=addrmod)
+    d0 = sfpadd(d0, pa)
+    d1 = sfpadd(d1, pb)
+    return d0, d1
+
+# A pass's softmax state for eight rows (one per head) is a statistics block in Dst, rows stats..stats + 7: each
+# row's running maximum in its even columns and its denominator in its odd ones. The chunk's maxima (m0: heads
+# 0..3, m1: 4..7) join the running ones; each head's correction exp(old - new) goes to the even columns of rows
+# alpha..alpha + 7, the new maxima to the statistics and, in both column parities, to the softmax's rows
+# maximum..maximum + 7; the denominators take the corrections.
+@sfpu(templates=('maximum', 'alpha'), offsets=('stats',), inputs={'m0': 5, 'm1': 6},
+      constants={11: 0x3E2AAAAB, 13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_attention_running(stats, m0, m1):
+    new = sfpmax(sfpload(stats), reduce_subvec_max(m0))
+    a = exp_negative(sfpadd(sfpload(stats), new, negate_b=True))
+    sfpstore(new, stats)
+    sfpstore(new, maximum)
+    sfpstore(new, maximum + 2)
+    sfpstore(a, alpha)
+    sfpstore(sfpmul(sfpload(stats + 2), a), stats + 2)
+    new = sfpmax(sfpload(stats + 4), reduce_subvec_max(m1))
+    a = exp_negative(sfpadd(sfpload(stats + 4), new, negate_b=True))
+    sfpstore(new, stats + 4)
+    sfpstore(new, maximum + 4)
+    sfpstore(new, maximum + 6)
+    sfpstore(a, alpha + 4)
+    sfpstore(sfpmul(sfpload(stats + 6), a), stats + 6)
+
+# Each lane's sum of a chunk's P, heads 0..3 (d0) and 4..7 (d1).
+@sfpu(outputs={'d0': 5, 'd1': 6})
+def sfpu_attention_sum_start():
+    d0 = sfploadi(0)
+    d1 = sfploadi(0)
+    return d0, d1
+
+# The even columns' sums (lane l: column 2l of each block, in block order) wait in the even columns of rows
+# lanes..lanes + 7 while the odd columns' accumulate from 0.
+@sfpu(offsets=('lanes',), inputs={'d0': 5, 'd1': 6}, outputs={'d0': 5, 'd1': 6})
+def sfpu_attention_sum_park(lanes, d0, d1):
+    sfpstore(d0, lanes)
+    sfpstore(d1, lanes + 4)
+    d0 = sfploadi(0)
+    d1 = sfploadi(0)
+    return d0, d1
+
+# A row's denominator (lane 0 of d) plus its 16 column sums one at a time in column order, 0 to 15: e holds column 2l
+# in lane l and o column 2l + 1. Rotated once (lane l takes lane l - 1), the running sum starts in lane 1 and takes
+# columns 2k and 2k + 1 at step k, ending in lane 0.
+@sfpu_helper()
+def add_columns_in_order(d, e, o):
+    d = sfpshft2(d, mode='rotate')
+    e = sfpshft2(e, mode='rotate')
+    o = sfpshft2(o, mode='rotate')
+    d = sfpadd(d, e)
+    d = sfpadd(d, o)
+    d = sfpshft2(d, mode='rotate')
+    d = sfpadd(d, e)
+    d = sfpadd(d, o)
+    d = sfpshft2(d, mode='rotate')
+    d = sfpadd(d, e)
+    d = sfpadd(d, o)
+    d = sfpshft2(d, mode='rotate')
+    d = sfpadd(d, e)
+    d = sfpadd(d, o)
+    d = sfpshft2(d, mode='rotate')
+    d = sfpadd(d, e)
+    d = sfpadd(d, o)
+    d = sfpshft2(d, mode='rotate')
+    d = sfpadd(d, e)
+    d = sfpadd(d, o)
+    d = sfpshft2(d, mode='rotate')
+    d = sfpadd(d, e)
+    d = sfpadd(d, o)
+    d = sfpshft2(d, mode='rotate')
+    d = sfpadd(d, e)
+    d = sfpadd(d, o)
+    return d
+
+# The chunk's column sums join the denominators (lane 0 of the odd columns), the even columns' from rows lanes.., the
+# odd columns' from d0 (heads 0..3) and d1 (4..7).
+@sfpu(templates=('lanes',), offsets=('stats',), inputs={'d0': 5, 'd1': 6})
+def sfpu_attention_sum_store(stats, d0, d1):
+    sfpstore(add_columns_in_order(sfpload(stats + 2), sfpload(lanes), d0), stats + 2)
+    sfpstore(add_columns_in_order(sfpload(stats + 6), sfpload(lanes + 4), d1), stats + 6)
+
+# The running attention output (Dst rows row + 8 t + h for tile t, head h) times each head's correction from rows
+# alpha.. (sfpu_attention_running).
+@sfpu(templates=('row', 'alpha'))
+def sfpu_attention_rescale():
+    a = sfpload(alpha)
+    sfpstore(sfpmul(sfpload(row), a), row)
+    sfpstore(sfpmul(sfpload(row + 2), a), row + 2)
+    sfpstore(sfpmul(sfpload(row + 8), a), row + 8)
+    sfpstore(sfpmul(sfpload(row + 10), a), row + 10)
+    sfpstore(sfpmul(sfpload(row + 16), a), row + 16)
+    sfpstore(sfpmul(sfpload(row + 18), a), row + 18)
+    sfpstore(sfpmul(sfpload(row + 24), a), row + 24)
+    sfpstore(sfpmul(sfpload(row + 26), a), row + 26)
+    a = sfpload(alpha + 4)
+    sfpstore(sfpmul(sfpload(row + 4), a), row + 4)
+    sfpstore(sfpmul(sfpload(row + 6), a), row + 6)
+    sfpstore(sfpmul(sfpload(row + 12), a), row + 12)
+    sfpstore(sfpmul(sfpload(row + 14), a), row + 14)
+    sfpstore(sfpmul(sfpload(row + 20), a), row + 20)
+    sfpstore(sfpmul(sfpload(row + 22), a), row + 22)
+    sfpstore(sfpmul(sfpload(row + 28), a), row + 28)
+    sfpstore(sfpmul(sfpload(row + 30), a), row + 30)
 
 @sfpu(templates=('offset',), constants={11: 0x40E00000, 12: 0xC0E00000, 13: 0x3FB8AA3B, 14: 0x3F317218})
 def sfpu_swiglu_body():
@@ -315,7 +390,6 @@ def sfpu_swiglu_body():
     r = sfprecip(denominator)
     correction = sfpmad(denominator, r, sfploadi(0x40000000), negate_product=True)
     r = sfpmul(r, correction)
-    x = sfpmin(sfpload(16 + offset, fmt='bf16'), sfploadi(0x40E00000))
     with sfpsetcc(x, cc='lt0'):
         r = sfpmul(e, r)
     up = sfpmin(sfpload(offset, fmt='bf16'), sfploadi(0x40E00000))

@@ -59,7 +59,7 @@ def bitonic4(m, direction):
         m.swap(a, b, direction)
 
 
-def top4_lists(values, columns=8, sorted_output=True):
+def top4_lists(values, columns=8):
     m = SFPU(values, columns)
     sort4(m, (0, 2))             # Four-element lists: descending/ascending/D/A.
     m.transpose()
@@ -69,26 +69,6 @@ def top4_lists(values, columns=8, sorted_output=True):
     bitonic4(m, (0, 1))          # Retained s0 descending, retained s2 ascending.
     m.transpose()
     m.swap(0, 2)                 # Retain top four of sixteen.
-    m.transpose()
-    if sorted_output:
-        bitonic4(m, (0, 1, 2, 3))
-    return m
-
-
-def full_sort16(values, columns=8):
-    m = SFPU(values, columns)
-    # Standard bitonic network, q = r + 4*s.
-    m.swap(0, 1)
-    m.swap(2, 3, ())
-    bitonic4(m, (0, 2))
-    m.transpose()
-    m.swap(0, 1)
-    m.swap(2, 3, ())
-    m.transpose()
-    bitonic4(m, (0, 1))
-    m.transpose()
-    for a, b in ((0, 2), (1, 3), (0, 1), (2, 3)):
-        m.swap(a, b)
     m.transpose()
     bitonic4(m, (0, 1, 2, 3))
     return m
@@ -117,41 +97,30 @@ def check32(values, garbage=None):
     assert [v for v, _ in candidates[:4]] == sorted(values, reverse=True)[:4]
 
 
-def check(values, columns, exhaustive=False):
-    for sorted_output in (False, True):
-        m = top4_lists(values, columns, sorted_output)
-        lists = m.lists()
-        for c, result in enumerate(lists):
-            source = [values[physical_index(r, s, c, columns)]
-                      for r in range(4) for s in range(4)]
-            expected = sorted(source, reverse=True)[:4]
-            actual = [v for v, _ in result]
-            assert (actual if sorted_output else sorted(actual, reverse=True)) == expected
-            assert len({i for _, i in result}) == 4
-            assert all(values[i] == v for v, i in result)
-        if sorted_output:
-            heads = [0] * columns
-            winners = []
-            for _ in range(4):
-                c = max(range(columns), key=lambda c: lists[c][heads[c]][0]
-                        if heads[c] < 4 else -float('inf'))
-                winners.append(lists[c][heads[c]])
-                heads[c] += 1
-            assert [v for v, _ in winners] == sorted(values, reverse=True)[:4]
-            assert len({i for _, i in winners}) == 4
-    if exhaustive:
-        m = full_sort16(values, columns)
-        for c in range(columns):
-            actual = [m.reg[r][s][c][0] for s in range(4) for r in range(4)]
-            source = [values[physical_index(r, s, c, columns)]
-                      for r in range(4) for s in range(4)]
-            assert actual == sorted(source, reverse=True)
+def check(values, columns):
+    m = top4_lists(values, columns)
+    lists = m.lists()
+    for c, result in enumerate(lists):
+        source = [values[physical_index(r, s, c, columns)]
+                  for r in range(4) for s in range(4)]
+        assert [v for v, _ in result] == sorted(source, reverse=True)[:4]
+        assert len({i for _, i in result}) == 4
+        assert all(values[i] == v for v, i in result)
+    heads = [0] * columns
+    winners = []
+    for _ in range(4):
+        c = max(range(columns), key=lambda c: lists[c][heads[c]][0]
+                if heads[c] < 4 else -float('inf'))
+        winners.append(lists[c][heads[c]])
+        heads[c] += 1
+    assert [v for v, _ in winners] == sorted(values, reverse=True)[:4]
+    assert len({i for _, i in winners}) == 4
 
 
 def main():
     for bits in itertools.product((0, 1), repeat=16):
-        check(bits, 1, True)
-    print('PASS: all 65,536 binary 16-element groups, sorted/pruned/full-sort networks')
+        check(bits, 1)
+    print('PASS: all 65,536 binary 16-element groups')
     rng = random.Random(20260913)
     for _ in range(2000):
         values = list(range(-64, 64))
@@ -173,9 +142,7 @@ def main():
         check32(values[:32], values[32:])
     print('PASS: signed-zero/infinity and duplicate-value permutation checks (NaN policy not specified)')
     for name, m in (
-        ('full sort16', full_sort16(list(range(128)))),
         ('top4 lists', top4_lists(list(range(128)))),
-        ('top4 unordered', top4_lists(list(range(128)), sorted_output=False)),
         ('32 -> eight sorted lists', top4_32(list(range(32)))[0]),
     ):
         cycles = 2 * m.ops['SFPSWAP'] + m.ops['SFPTRANSP']
