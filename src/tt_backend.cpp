@@ -5,6 +5,7 @@
 
 #include "constants.h"
 #include "hf.h"
+#include "mmio_fence.h"
 #include "model.h"
 #include "requant.h"
 #include "tensor.h"
@@ -29,7 +30,6 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <immintrin.h>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -65,10 +65,10 @@ constexpr uint32_t bar4_first_tlb = 202;
 // (the ARC firmware writes TT_L1_ARC_FW_SCRATCH_ADDR on every Tensix).
 constexpr uint32_t l1_scratch_window = 2u * TtMeshConfig::tiles_per_chip;
 constexpr uint32_t l1_scratch_base = 0x1000u;
-// At 32 tiles each shard has a group of helper tiles on the same row in the next usable columns (helper h's shard index
-// (1 + h) * TT_MAX_GLOBAL_SHARDS + the shard's; brisc.cpp gives them work: helper 0, the partner, is also the attention
-// helper), started and stopped with the shards, each with two BAR0 windows (L1 and registers) past the idle tiles',
-// outside the peer mappings (peer_bar_bytes).
+// Each shard has a group of helper tiles on the same row in the next usable columns (helper h's shard index
+// (1 + h) * TT_MAX_GLOBAL_SHARDS + the shard's; brisc.cpp gives them work: helper 0, the partner, is also the decode
+// attention helper at 32 tiles), started and stopped with the shards, each with two BAR0 windows (L1 and registers)
+// past the idle tiles', outside the peer mappings (peer_bar_bytes).
 constexpr uint32_t partner_window = l1_scratch_window + 2u;
 static_assert(partner_window * bar0_tlb_window_bytes >= peer_bar_bytes);
 constexpr size_t max_helpers = (bar4_first_tlb - partner_window) / (2 * TtMeshConfig::tiles_per_chip);
@@ -192,6 +192,8 @@ struct TtFirmwareRuntime {
         uint64_t bar4 = 0;
     };
     std::array<ChipBars, TtMeshConfig::max_chips> bars;
+    // Each chip's /dev/tenstorrent index (with --sim, the simulator's chip index).
+    std::array<uint32_t, TtMeshConfig::max_chips> device_ids{0, 1, 2, 3};
     std::array<uint32_t, TtMeshConfig::max_chips> worker_columns{1, 1, 1, 1};
     std::array<std::array<uint32_t, max_helpers>, TtMeshConfig::max_chips> helper_columns{};
     std::array<std::array<uint64_t, TtMeshConfig::max_chips>, TtMeshConfig::max_chips> peer_bars{};
@@ -211,12 +213,12 @@ uint32_t worker_coord(size_t chip, size_t local) {
     return (default_tensix_shards[local].coord & ~63u) | current_runtime->worker_columns[chip];
 }
 
-// Only the 32-shard mapping has partner tiles.
+// Only the 32-shard mapping's decode splits attention with the partner tiles.
 bool mesh_has_partners(TtMeshConfig mesh) {
     return mesh.shard_count > TT_GPT_OSS_KV_HEADS;
 }
 
-// Helper tiles a shard at 32 shards: 7 (64 tiles a chip), or TTLAB_HELPERS.
+// Helper tiles a shard: 7 (64 tiles a chip), or TTLAB_HELPERS.
 size_t helper_count() {
     static const size_t count = [] {
         const char *v = std::getenv("TTLAB_HELPERS");
@@ -227,10 +229,6 @@ size_t helper_count() {
         return size_t(n);
     }();
     return count;
-}
-
-size_t mesh_helpers(TtMeshConfig mesh) {
-    return mesh_has_partners(mesh) ? helper_count() : 0;
 }
 
 uint32_t partner_coord(size_t chip, size_t local, size_t helper = 0) {
@@ -248,6 +246,42 @@ uint32_t helper_runs() {
         return uint32_t(n);
     }();
     return runs;
+}
+
+// Physical Tensix columns to treat as harvested on top of the firmware's mask: TTLAB_EXTRA_HARVEST, comma-separated
+// DEVICE:COLUMN pairs (e.g. "1:2,3:14"), DEVICE the /dev/tenstorrent index (with --sim, the simulator's chip index).
+// It can only take columns away; a column the firmware harvested stays harvested.
+uint32_t extra_harvested_columns(size_t chip) {
+    static const std::map<uint32_t, uint32_t> masks = [] {
+        std::map<uint32_t, uint32_t> result;
+        const char *v = std::getenv("TTLAB_EXTRA_HARVEST");
+        const std::string_view text = v ? v : "";
+        const auto number = [&](std::string_view field) {
+            uint32_t n = 0;
+            const auto parsed = std::from_chars(field.data(), field.data() + field.size(), n);
+            if (field.empty() || parsed.ec != std::errc{} || parsed.ptr != field.data() + field.size()) {
+                throw std::runtime_error("TTLAB_EXTRA_HARVEST must be DEVICE:COLUMN pairs separated by commas, not \"" +
+                                         std::string(text) + "\"");
+            }
+            return n;
+        };
+        for (size_t start = 0; start < text.size();) {
+            const size_t end = std::min(text.find(',', start), text.size());
+            const std::string_view pair = text.substr(start, end - start);
+            const size_t colon = pair.find(':');
+            const uint32_t device = number(pair.substr(0, colon));
+            const uint32_t column = number(colon == pair.npos ? std::string_view{} : pair.substr(colon + 1));
+            if (column < 1 || column > 16 || column == 8 || column == 9) {
+                throw std::runtime_error("TTLAB_EXTRA_HARVEST column " + std::to_string(column) +
+                                         " is not a physical Tensix column (1-7, 10-16)");
+            }
+            result[device] |= 1u << column;
+            start = end + 1;
+        }
+        return result;
+    }();
+    const auto found = masks.find(current_runtime->device_ids[chip]);
+    return found == masks.end() ? 0 : found->second;
 }
 
 const TtFirmwareRuntime::ChipBars &chip_bars(size_t chip) {
@@ -344,9 +378,9 @@ SiliconAddress silicon_pci_mem_ptr(uint64_t paddr, uint32_t size) {
 }
 
 void silicon_pci_mem_rd_bytes(uint64_t paddr, void *dst, uint32_t size) {
-    // SFENCE orders only stores; a read must not pass the writes before it.
-    _mm_mfence();
+    fence_before_mmio_read();
     copy_from_mmio_scalar(dst, silicon_pci_mem_ptr(paddr, size).ptr, size);
+    fence_after_mmio_read();
 }
 
 void silicon_pci_mem_wr_bytes(uint64_t paddr, const void *src, uint32_t size) {
@@ -356,7 +390,7 @@ void silicon_pci_mem_wr_bytes(uint64_t paddr, const void *src, uint32_t size) {
     } else {
         copy_to_mmio_scalar(target.ptr, src, size);
     }
-    _mm_sfence();
+    fence_after_mmio_write();
 }
 
 void silicon_clock(uint32_t) {}
@@ -636,7 +670,7 @@ void configure_tile_windows(TtSimApi &api, TtMeshConfig mesh) {
         const size_t local = shard % TtMeshConfig::tiles_per_chip;
         configure_bar0_window(api, chip, uint32_t(local * 2), worker_coord(chip, local), 0);
         configure_bar0_window(api, chip, uint32_t(local * 2 + 1), worker_coord(chip, local), tile_reg_window_base);
-        for (size_t helper = 0; helper < mesh_helpers(mesh); ++helper) {
+        for (size_t helper = 0; helper < helper_count(); ++helper) {
             const uint32_t window = partner_window + uint32_t((helper * TtMeshConfig::tiles_per_chip + local) * 2);
             configure_bar0_window(api, chip, window, partner_coord(chip, local, helper), 0);
             configure_bar0_window(api, chip, window + 1u, partner_coord(chip, local, helper), tile_reg_window_base);
@@ -674,9 +708,8 @@ uint64_t partner_reg_addr(size_t shard, uint32_t addr, size_t helper = 0) {
 }
 
 void configure_worker_placement(TtSimApi &api, TtMeshConfig mesh) {
-    if (mesh.chip_count() == 1) {
-        return;
-    }
+    // One chip has no couriers: its workers take the first usable column.
+    const bool one_chip = mesh.chip_count() == 1;
     for (size_t chip = 0; chip < mesh.chip_count(); ++chip) {
         const size_t shard = chip * TtMeshConfig::tiles_per_chip;
         const auto reg = [&](uint32_t offset) { return read_u32(api, tile_reg_addr(shard, 0xFFB20000u + offset)); };
@@ -685,7 +718,9 @@ void configure_worker_placement(TtSimApi &api, TtMeshConfig mesh) {
             throw std::runtime_error("unexpected worker coordinate translation configuration");
         }
         const uint32_t pcie_column = translated_x(19u);
-        const uint32_t harvested = reg(0x108u);
+        const uint32_t extra = extra_harvested_columns(chip);
+        const uint32_t harvested = reg(0x108u) | extra;
+        const std::string extra_note = extra ? " with TTLAB_EXTRA_HARVEST" : "";
         constexpr uint32_t columns[] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 10u, 11u, 12u, 13u, 14u, 15u, 16u};
         const auto usable = [&](uint32_t x) {
             const uint32_t physical = translated_x(x);
@@ -701,19 +736,21 @@ void configure_worker_placement(TtSimApi &api, TtMeshConfig mesh) {
             if (!fallback) {
                 fallback = x;
             }
-            if (translated_x(x) == pcie_column) {
+            if (!one_chip && translated_x(x) == pcie_column) {
                 column = x;
             }
         }
         if (!column) {
             if (!fallback) {
-                throw std::runtime_error("no active Tensix column available");
+                throw std::runtime_error("no active Tensix column available" + extra_note);
             }
             column = fallback;
-            std::fprintf(stderr,
-                         "warning: chip %zu PCIe-aligned physical Tensix column %u is unavailable (harvested); "
-                         "using logical column %u (physical %u), which may reduce PCIe performance\n",
-                         chip, pcie_column, column, translated_x(column));
+            if (!one_chip) {
+                std::fprintf(stderr,
+                             "warning: chip %zu PCIe-aligned physical Tensix column %u is unavailable (harvested); "
+                             "using logical column %u (physical %u), which may reduce PCIe performance\n",
+                             chip, pcie_column, column, translated_x(column));
+            }
         }
         const uint32_t physical = translated_x(column);
         current_runtime->worker_columns[chip] = column;
@@ -722,7 +759,7 @@ void configure_worker_placement(TtSimApi &api, TtMeshConfig mesh) {
             return uint32_t(std::abs(int32_t(translated_x(x)) - int32_t(physical)));
         };
         std::vector<uint32_t> group{column};
-        for (size_t helper = 0; helper < mesh_helpers(mesh); ++helper) {
+        for (size_t helper = 0; helper < helper_count(); ++helper) {
             uint32_t partner = 0;
             for (uint32_t x : columns) {
                 if (usable(x) && std::find(group.begin(), group.end(), x) == group.end() &&
@@ -731,8 +768,8 @@ void configure_worker_placement(TtSimApi &api, TtMeshConfig mesh) {
                 }
             }
             if (!partner) {
-                throw std::runtime_error("not enough active Tensix columns for " + std::to_string(mesh_helpers(mesh)) +
-                                         " helper tiles a shard");
+                throw std::runtime_error("not enough active Tensix columns for " + std::to_string(helper_count()) +
+                                         " helper tiles a shard" + extra_note);
             }
             current_runtime->helper_columns[chip][helper] = partner;
             group.push_back(partner);
@@ -741,9 +778,13 @@ void configure_worker_placement(TtSimApi &api, TtMeshConfig mesh) {
         // nearest-first order the hops back west go round the whole ring and share links with the others, so chain
         // the same tiles in ring order from the worker instead.
         auto &helpers = current_runtime->helper_columns[chip];
-        std::sort(helpers.begin(), helpers.begin() + mesh_helpers(mesh), [&](uint32_t a, uint32_t b) {
+        std::sort(helpers.begin(), helpers.begin() + helper_count(), [&](uint32_t a, uint32_t b) {
             return (translated_x(a) + 17u - physical) % 17u < (translated_x(b) + 17u - physical) % 17u;
         });
+        if (extra) {
+            std::fprintf(stderr, "chip %zu (device %u): TTLAB_EXTRA_HARVEST mask 0x%x; workers in physical column %u\n",
+                         chip, current_runtime->device_ids[chip], extra, physical);
+        }
         // Use the bootstrap register window to verify every candidate before starting firmware.
         for (size_t local = 0; local < TtMeshConfig::tiles_per_chip; ++local) {
             for (uint32_t x : group) {
@@ -789,24 +830,28 @@ void write_mesh_config_to_l1(TtSimApi &api, TtMeshConfig mesh) {
             write_u32(api, tile_l1_addr(shard, TT_L1_SHARD_COORD_ADDR + uint32_t(peer * sizeof(uint32_t))),
                       worker_coord(chip, peer));
         }
-        if (mesh_has_partners(mesh)) {
-            write_u32(api, tile_l1_addr(shard, TT_L1_PARTNER_COORD_ADDR), partner_coord(chip, courier));
-            write_u32(api, tile_l1_addr(shard, TT_L1_HELPER_RUNS_ADDR), helper_runs());
-            write_u32(api, tile_l1_addr(shard, TT_L1_HELPER_COUNT_ADDR), uint32_t(mesh_helpers(mesh)));
-            write_u32(api, tile_l1_addr(shard, TT_L1_CHAIN_UP_ADDR), 0);
-            write_u32(api, tile_l1_addr(shard, TT_L1_CHAIN_DOWN_ADDR), partner_coord(chip, courier));
-        }
-        for (size_t helper = 0; helper < mesh_helpers(mesh); ++helper) {
+        write_u32(api, tile_l1_addr(shard, TT_L1_PARTNER_COORD_ADDR), partner_coord(chip, courier));
+        write_u32(api, tile_l1_addr(shard, TT_L1_HELPER_RUNS_ADDR), helper_runs());
+        write_u32(api, tile_l1_addr(shard, TT_L1_HELPER_COUNT_ADDR), uint32_t(helper_count()));
+        write_u32(api, tile_l1_addr(shard, TT_L1_CHAIN_UP_ADDR), 0);
+        write_u32(api, tile_l1_addr(shard, TT_L1_CHAIN_DOWN_ADDR), partner_coord(chip, courier));
+        for (size_t helper = 0; helper < helper_count(); ++helper) {
             write_u32(api, tile_l1_addr(shard, TT_L1_HELPER_COORD_ADDR + uint32_t(helper * sizeof(uint32_t))),
                       partner_coord(chip, courier, helper));
             write_u32(api, partner_l1_addr(shard, TT_L1_PARTNER_COORD_ADDR, helper), worker_coord(chip, courier));
             write_u32(api, partner_l1_addr(shard, TT_L1_SHARD_INDEX_ADDR, helper),
                       uint32_t((1 + helper) * TT_MAX_GLOBAL_SHARDS + shard));
+            // Its peers: the same helper of each local peer (on one chip it gathers its expert pass groups with them).
+            write_u32(api, partner_l1_addr(shard, TT_L1_PEER_INDEX_ADDR, helper), uint32_t(courier));
+            for (size_t peer = 0; peer < TT_MAX_SHARDS; ++peer) {
+                const uint32_t addr = TT_L1_SHARD_COORD_ADDR + uint32_t(peer * sizeof(uint32_t));
+                write_u32(api, partner_l1_addr(shard, addr, helper), partner_coord(chip, peer, helper));
+            }
             write_u32(api, partner_l1_addr(shard, TT_L1_HELPER_RUNS_ADDR, helper), helper_runs());
             write_u32(api, partner_l1_addr(shard, TT_L1_CHAIN_UP_ADDR, helper),
                       helper ? partner_coord(chip, courier, helper - 1) : worker_coord(chip, courier));
             write_u32(api, partner_l1_addr(shard, TT_L1_CHAIN_DOWN_ADDR, helper),
-                      helper + 1 < mesh_helpers(mesh) ? partner_coord(chip, courier, helper + 1) : 0);
+                      helper + 1 < helper_count() ? partner_coord(chip, courier, helper + 1) : 0);
         }
     }
 }
@@ -979,7 +1024,7 @@ void find_idle_tiles(TtSimApi &api, TtMeshConfig mesh) {
         const size_t shard = chip * mesh.local_shard_count();
         const auto reg = [&](uint32_t offset) { return read_u32(api, tile_reg_addr(shard, 0xFFB20000u + offset)); };
         const auto translated_x = [&](uint32_t x) { return (reg(0x118u + x / 6u * 4u) >> (x % 6u * 5u)) & 31u; };
-        const uint32_t harvested = reg(0x108u);
+        const uint32_t harvested = reg(0x108u) | extra_harvested_columns(chip);
         const uint32_t rows_off = reg(0x110u);
         if (!(reg(0x100u) & (1u << 14))) {
             throw std::runtime_error("unexpected worker coordinate translation configuration");
@@ -992,7 +1037,7 @@ void find_idle_tiles(TtSimApi &api, TtMeshConfig mesh) {
                             (harvested & (1u << physical)) || (rows_off & (1u << y));
                 for (size_t local = 0; local < mesh.local_shard_count(); ++local) {
                     skip |= worker_coord(chip, local) == coord;
-                    for (size_t helper = 0; helper < mesh_helpers(mesh); ++helper) {
+                    for (size_t helper = 0; helper < helper_count(); ++helper) {
                         skip |= partner_coord(chip, local, helper) == coord;
                     }
                 }
@@ -1010,7 +1055,7 @@ void find_idle_tiles(TtSimApi &api, TtMeshConfig mesh) {
     }
     std::fprintf(stderr,
                  "layout: %zu chip%s, %zu worker tiles a chip with %zu helper tiles each, %zu idle tiles on chip 0\n",
-                 mesh.chip_count(), mesh.chip_count() == 1 ? "" : "s", mesh.local_shard_count(), mesh_helpers(mesh),
+                 mesh.chip_count(), mesh.chip_count() == 1 ? "" : "s", mesh.local_shard_count(), helper_count(),
                  current_runtime->idle_tiles[0].size());
 }
 
@@ -1725,6 +1770,7 @@ void open_tt_firmware_runtime(TtFirmwareRuntime &runtime, TtFirmwareBackend back
             }
             for (size_t chip = 0; chip < mesh.chip_count(); ++chip) {
                 runtime.devices[chip] = open_silicon_device(ids[chip]);
+                runtime.device_ids[chip] = ids[chip];
                 // Synthetic host addresses, matching libttsim's per-device 64-GiB stride.
                 const uint64_t base = uint64_t(chip) << 36;
                 runtime.bars[chip] = {base + bar0_base, base + bar4_base};
@@ -2081,7 +2127,7 @@ void start_brisc_firmware(TtSimApi &api, TtMeshConfig mesh, uint32_t experts) {
         return tile < shards ? tile_reg_addr(tile, soft_reset_addr)
                              : partner_reg_addr(tile % shards, soft_reset_addr, tile / shards - 1);
     };
-    const size_t tiles = (1 + mesh_helpers(mesh)) * shards;
+    const size_t tiles = (1 + helper_count()) * shards;
     for (size_t tile = 0; tile < tiles; ++tile) {
         write_u32(api, l1(tile, TT_L1_SENTINEL_ADDR), 0);
         write_u32(api, l1(tile, TT_L1_GO_ADDR), 0);
@@ -2110,7 +2156,7 @@ void start_brisc_firmware(TtSimApi &api, TtMeshConfig mesh, uint32_t experts) {
 void stop_brisc_firmware(TtSimApi &api, TtMeshConfig mesh) {
     for (size_t shard = 0; shard < mesh.shard_count; ++shard) {
         write_u32(api, tile_reg_addr(shard, soft_reset_addr), all_riscv_reset_bits);
-        for (size_t helper = 0; helper < mesh_helpers(mesh); ++helper) {
+        for (size_t helper = 0; helper < helper_count(); ++helper) {
             write_u32(api, partner_reg_addr(shard, soft_reset_addr, helper), all_riscv_reset_bits);
         }
     }
@@ -2156,8 +2202,7 @@ void issue_brisc_command(TtSimApi &api, TtMeshConfig mesh, size_t max_iterations
 
     for (size_t shard = 0; shard < mesh.shard_count; ++shard) {
         const uint32_t result = read_u32(api, tile_l1_addr(shard, TT_L1_SENTINEL_ADDR));
-        std::fprintf(stderr, "BRISC shard %zu: sentinel 0x%08x, waypoint 0x%08x, GO %u\n", shard, result,
-                     read_u32(api, tile_l1_addr(shard, TT_L1_WAYPOINT_ADDR)),
+        std::fprintf(stderr, "BRISC shard %zu: sentinel 0x%08x, GO %u\n", shard, result,
                      read_u32(api, tile_l1_addr(shard, TT_L1_GO_ADDR)));
         for (size_t peer = 0; peer < mesh.local_shard_count(); ++peer) {
             const uint32_t offset = uint32_t(peer * sizeof(uint32_t));
@@ -2603,8 +2648,7 @@ void device_token(TtSimApi &api, TtMeshConfig mesh, SimModelState &state, int32_
     // Flags, token and position are adjacent words: one write a shard (on silicon each write call costs ~0.1 us).
     static_assert(TT_L1_TOKEN_INDEX_ADDR == TT_L1_TOKEN_FLAGS_ADDR + 4 &&
                   TT_L1_LAYER_POSITION_ADDR == TT_L1_TOKEN_FLAGS_ADDR + 8);
-    const uint32_t flags =
-        (compute_logits ? TT_TOKEN_FLAG_LOGITS : 0u) | (profiling_enabled ? TT_TOKEN_FLAG_PROFILE : 0u);
+    const uint32_t flags = compute_logits ? TT_TOKEN_FLAG_LOGITS : 0u;
     const uint32_t words[3] = {flags, uint32_t(token), uint32_t(position)};
     for (size_t shard = 0; shard < mesh.shard_count; ++shard) {
         api.pci_mem_wr_bytes(tile_l1_addr(shard, TT_L1_TOKEN_FLAGS_ADDR), words, sizeof(words));
@@ -2645,8 +2689,7 @@ void device_prefill(TtSimApi &api, TtMeshConfig mesh, SimModelState &state, cons
                              uint32_t(count * sizeof(uint32_t)));
         write_u32(api, tile_l1_addr(shard, TT_L1_PREFILL_COUNT_ADDR), uint32_t(count));
         write_u32(api, tile_l1_addr(shard, TT_L1_LAYER_POSITION_ADDR), uint32_t(position));
-        write_u32(api, tile_l1_addr(shard, TT_L1_TOKEN_FLAGS_ADDR),
-                  (compute_logits ? TT_TOKEN_FLAG_LOGITS : 0u) | (profiling_enabled ? TT_TOKEN_FLAG_PROFILE : 0u));
+        write_u32(api, tile_l1_addr(shard, TT_L1_TOKEN_FLAGS_ADDR), compute_logits ? TT_TOKEN_FLAG_LOGITS : 0u);
         write_u32(api, tile_l1_addr(shard, TT_L1_COMMAND_ADDR), TT_COMMAND_PREFILL);
     }
     const auto command_begin = profile_time();
@@ -3353,7 +3396,7 @@ void write_layer_descriptors_to_l1(TtSimApi &api, TtMeshConfig mesh, SimModelSta
             fill_layer_descriptor(descriptors.data() + i * TT_LAYER_DESC_WORDS, state.layers[i], shard);
         }
         api.pci_mem_wr_bytes(tile_l1_addr(shard, TT_LAYER_DESC_L1_ADDR), descriptors.data(), descriptor_bytes);
-        for (size_t helper = 0; helper < mesh_helpers(mesh); ++helper) {
+        for (size_t helper = 0; helper < helper_count(); ++helper) {
             // The helpers on the shard's row reach the shard's DRAM through the same endpoints.
             api.pci_mem_wr_bytes(partner_l1_addr(shard, TT_LAYER_DESC_L1_ADDR, helper), descriptors.data(),
                                  descriptor_bytes);

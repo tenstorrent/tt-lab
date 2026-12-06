@@ -14,7 +14,8 @@ comparison as failed. Runs are serial and interleaved as balanced pairs
 (AB, BA, AB, ...) after one discarded warmup run of each binary. The metric is
 the --profile device cycles/token of one stage (default total), never host
 time. Without --numerical, both binaries must also produce identical token
-streams.
+streams. Both must be PROFILE=1 builds (make.py --env PROFILE=1): a release
+build's firmware has no stage marks and refuses --profile.
 
 The result is the mean of per-pair relative differences (B - A) / A with a 95%
 percentile bootstrap interval over pairs. With minimum effect E: an interval
@@ -29,6 +30,7 @@ result is never rerun until it decides.
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -237,7 +239,11 @@ def main():
     args = parser.parse_args(argv[:split])
     args.args = argv[split + 1:]
     if args.self_test:
-        return not unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful()
+        tests = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
+        output = io.StringIO()
+        passed = unittest.TextTestRunner(output).run(tests).wasSuccessful()
+        sys.stderr.write("" if passed else output.getvalue())
+        return not passed
     if not args.b or not args.args or args.min_effect is None or args.ledger is None:
         parser.error("A, B, run arguments, --min-effect, and --ledger are required")
     try:

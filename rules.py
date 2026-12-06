@@ -9,6 +9,9 @@ def rules(ctx):
         # Vector types stay inside one translation unit, so GCC's notes on how they would be passed don't apply.
         '-Wno-psabi',
     ]
+    # PROFILE=1: a measurement build, whose firmware records --profile's stage cycles; releases never set it.
+    profile_opts = ['-DTT_PROFILE=1' if ctx.env.get('PROFILE') == '1' else '-DTT_PROFILE=0']
+    compile_opts += profile_opts
     if ctx.host.arch == 'x86_64':
         # X86_64_V4=1: AVX-512, for hosts that have it (the default stays x86-64-v3)
         compile_opts += ['-march=x86-64-v4' if ctx.env.get('X86_64_V4') == '1' else '-march=x86-64-v3']
@@ -48,6 +51,7 @@ def rules(ctx):
     ctx.rule(target, test_o_files, cmd=['g++', *compile_opts, *test_o_files, '-o', target])
 
     sfpi_opts = [
+        *profile_opts,
         '-O2', '-std=gnu++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
         '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics',
         '-ffreestanding', '-fno-builtin', '-ffp-contract=fast',
@@ -71,29 +75,28 @@ def rules(ctx):
     ctx.rule(':build', ['_out/tt-lab', '_out/test-core', '_out/kernels_sfpu.effects'])
 
     ctx.rule('_out/core-test.stamp', ['_out/test-core', 'tests/harmony_cases.jsonl'],
-             cmd=['/bin/sh', '-c', '_out/test-core && touch _out/core-test.stamp'], allow_output=True)
+             cmd=['/bin/sh', '-c', '_out/test-core && touch _out/core-test.stamp'])
     checkpoint = ctx.env.get('GPT_OSS_TEST_CHECKPOINT', ctx.path.expanduser('~/models/gpt-oss-20b-hf'))
     ctx.rule('_out/model-test.stamp',
              ['_out/tt-lab', 'tests/run.sh', 'tests/serve.py', f'{checkpoint}/config.json',
               f'{checkpoint}/tokenizer.json'],
              cmd=['/usr/bin/env', f'GPT_OSS_TEST_CHECKPOINT={checkpoint}', '/bin/sh', '-c',
-                  'tests/run.sh && touch _out/model-test.stamp'],
-             allow_output=True)
+                  'tests/run.sh && touch _out/model-test.stamp'])
     ctx.rule('_out/sfpu-test.stamp', ['tools/sfpu.py', 'src/kernels.sfpu', 'src/ckernel_ops.h'],
-             cmd=['/bin/sh', '-c', 'python3 tools/sfpu.py --self-test && touch _out/sfpu-test.stamp'],
-             allow_output=True)
+             cmd=['/bin/sh', '-c', 'python3 tools/sfpu.py --self-test && touch _out/sfpu-test.stamp'])
     ctx.rule('_out/router-test.stamp', 'tools/test_router_top4.py',
-             cmd=['/bin/sh', '-c', 'python3 tools/test_router_top4.py && touch _out/router-test.stamp'],
-             allow_output=True)
+             cmd=['/bin/sh', '-c', 'python3 tools/test_router_top4.py && touch _out/router-test.stamp'])
     ctx.rule('_out/ab-test.stamp', 'tools/ab.py',
-             cmd=['/bin/sh', '-c', 'python3 tools/ab.py --self-test && touch _out/ab-test.stamp'],
-             allow_output=True)
+             cmd=['/bin/sh', '-c', 'python3 tools/ab.py --self-test && touch _out/ab-test.stamp'])
     ctx.rule('_out/collectives-test.stamp',
              ['tools/collectives.py', 'src/constants.h', 'src/brisc.cpp', 'rules.py',
               *[f'_out/brisc_{name}.elf' for name, _, _ in brisc_images]],
              cmd=['/bin/sh', '-c',
-                  'python3 tools/collectives.py --self-test --out _out && touch _out/collectives-test.stamp'],
-             allow_output=True)
+                  'python3 tools/collectives.py --self-test --out _out && touch _out/collectives-test.stamp'])
+    ctx.rule('_out/typestate-lint.stamp', ['tools/typestate_lint.py', 'src/brisc.cpp'],
+             cmd=['/bin/sh', '-c',
+                  'python3 tools/typestate_lint.py --self-test && python3 tools/typestate_lint.py src/brisc.cpp && '
+                  'touch _out/typestate-lint.stamp'])
     ctx.rule(':test', ['_out/core-test.stamp', '_out/sfpu-test.stamp', '_out/router-test.stamp',
-                       '_out/ab-test.stamp', '_out/collectives-test.stamp'])
+                       '_out/ab-test.stamp', '_out/collectives-test.stamp', '_out/typestate-lint.stamp'])
     ctx.rule(':test-model', [':test', '_out/model-test.stamp'])

@@ -5,6 +5,7 @@
 #include "constants.h"
 #include "fw.h"
 #include "tensix.h"
+#include "typestate.h"
 #include <bit>
 #include <stdint.h>
 
@@ -35,6 +36,8 @@ static_assert(scale_weight_replay + sfpu_scale_weight_body_instruction_count <= 
 #define NOC_READ_CMD_BUF 0u
 #define NOC_WRITE_CMD_BUF 1u
 #define NOC_ATOMIC_CMD_BUF 2u
+// NoC 1's command buffer for local peer writes (peer_write); NoC 1 reads nothing.
+#define NOC1_PEER_CMD_BUF 0u
 
 static_assert(TT_ROPE_COS_L1_ADDR % 64u == 0 && TT_ROPE_SIN_L1_ADDR % 64u == 0,
               "unpacker RoPE table bases must be 64-byte aligned");
@@ -107,12 +110,13 @@ struct DramRef {
     uint32_t addr;
 };
 
-static void noc_wr(uint32_t offset, uint32_t value) {
-    PHYS_WR32(NOC0_BASE + offset, value);
+// NoC 0's registers, or NoC 1's (`noc` 1): an expert pass's exchange post and the local gathers' northward writes.
+static void noc_wr(uint32_t offset, uint32_t value, uint32_t noc = 0u) {
+    PHYS_WR32(NOC0_BASE + noc * NOC_INSTANCE_OFFSET + offset, value);
 }
 
-static uint32_t noc_rd(uint32_t offset) {
-    return PHYS_RD32(NOC0_BASE + offset);
+static uint32_t noc_rd(uint32_t offset, uint32_t noc = 0u) {
+    return PHYS_RD32(NOC0_BASE + noc * NOC_INSTANCE_OFFSET + offset);
 }
 
 // This tile's NoC coordinate.
@@ -124,17 +128,14 @@ static uint32_t noc_cmd_offset(uint32_t cmd_buf, uint32_t reg) {
     return cmd_buf * NOC_CMD_BUF_OFFSET + reg;
 }
 
-static void waypoint(uint32_t value) {
-    PHYS_WR32(TT_L1_WAYPOINT_ADDR, value);
-}
-
 // Charge elapsed cycles on each tile's BRISC timeline, without draining asynchronous work.
 static uint32_t wall_clock() {
     return PHYS_RD32(0xFFB121F0u); // WALL_CLOCK_0, AICLK cycles
 }
 
+// Stage cycles for --profile, in a PROFILE=1 build only: elsewhere these compile to nothing.
 static void profile_begin() {
-    if (!(PHYS_RD32(TT_L1_TOKEN_FLAGS_ADDR) & TT_TOKEN_FLAG_PROFILE)) {
+    if constexpr (!TT_PROFILE) {
         return;
     }
     for (uint32_t stage = 0; stage < TT_PROFILE_STAGES; ++stage) {
@@ -144,7 +145,7 @@ static void profile_begin() {
 }
 
 static void profile_stage(uint32_t stage) {
-    if (!(PHYS_RD32(TT_L1_TOKEN_FLAGS_ADDR) & TT_TOKEN_FLAG_PROFILE)) {
+    if constexpr (!TT_PROFILE) {
         return;
     }
     const uint32_t now = wall_clock();
@@ -171,33 +172,52 @@ static void wait_tensix(uint32_t wait_mask) {
     }
 }
 
+// Waits on a counter word in this tile's L1 that one poster (another tile, or another chip's courier) writes through
+// the NoC. l1_wait_reached is the usual one: the count reaches `target` or is already past it, so the poster may run
+// ahead. l1_wait_equal is for a word whose poster can't move it past `value` before the wait sees it.
+// tools/collectives.py models each with the wait of the same name and checks that an exact one can't be missed.
+static void l1_wait_reached(uint32_t addr, uint32_t target) {
+    while (int32_t(PHYS_RD32(addr) - target) < 0) {
+        FENCE();
+    }
+}
+
+static void l1_wait_equal(uint32_t addr, uint32_t value) {
+    while (PHYS_RD32(addr) != value) {
+        FENCE();
+    }
+}
+
 static void noc_wait_cmd_accepted(uint32_t cmd_buf) {
     while (noc_rd(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL))) {
     }
 }
 
 // A command still in its command FIFO isn't counted yet, and CMD_CTRL doesn't show it.
-static void noc_wait_cmd_fifos_empty() {
-    while (noc_rd(NOC_CMD_BUF_AVAIL) != 0x10101010u) { // 16 free entries in each command buffer's FIFO
+static void noc_wait_cmd_fifos_empty(uint32_t noc = 0u) {
+    while (noc_rd(NOC_CMD_BUF_AVAIL, noc) != 0x10101010u) { // 16 free entries in each command buffer's FIFO
     }
 }
 
 // A trigger into a full command FIFO is dropped.
-static void noc_trigger(uint32_t cmd_buf) {
-    while (!((noc_rd(NOC_CMD_BUF_AVAIL) >> (8u * cmd_buf)) & 0xFFu)) {
+static void noc_trigger(uint32_t cmd_buf, uint32_t noc = 0u) {
+    while (!((noc_rd(NOC_CMD_BUF_AVAIL, noc) >> (8u * cmd_buf)) & 0xFFu)) {
     }
-    noc_wr(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL), 1u);
+    noc_wr(noc_cmd_offset(cmd_buf, NOC_CMD_CTRL), 1u, noc);
 }
 
-static void noc_wait_outstanding_id(uint32_t id) {
-    noc_wait_cmd_fifos_empty();
-    while (noc_rd(NOC_COUNTER_BASE + (NOC_MST_REQS_OUTSTANDING_ID0 + id) * sizeof(uint32_t)) & 0xFFu) {
+static void noc_wait_outstanding_id(uint32_t id, uint32_t noc = 0u) {
+    noc_wait_cmd_fifos_empty(noc);
+    while (noc_rd(NOC_COUNTER_BASE + (NOC_MST_REQS_OUTSTANDING_ID0 + id) * sizeof(uint32_t), noc) & 0xFFu) {
     }
 }
 
 static void noc_wait_outstanding_id0() {
-    noc_wait_outstanding_id(0u);
+    noc_wait_outstanding_id(noc_id::blocking);
 }
+
+// The cross-chip exchanges' posts (exchange_send) go on this transaction ID, which nothing else waits on.
+static constexpr uint32_t exchange_payload_id = noc_id::exchange;
 
 static float bf16_to_f32(uint16_t value) {
     return std::bit_cast<float>(uint32_t(value) << 16);
@@ -214,7 +234,7 @@ static void noc_read_to_l1_async_id(uint32_t id, uint32_t src_coord, uint32_t sr
 }
 
 static void noc_read_to_l1_async(uint32_t src_coord, uint32_t src_addr, uint32_t dst_addr, uint32_t size) {
-    noc_read_to_l1_async_id(0u, src_coord, src_addr, dst_addr, size);
+    noc_read_to_l1_async_id(noc_id::blocking, src_coord, src_addr, dst_addr, size);
 }
 
 // Completion only; scalar consumers must flush the noncoherent D$ before reading L1.
@@ -534,6 +554,21 @@ static void add_residual_slice(uint32_t dst_base, uint32_t src_base) {
     noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
     noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_CTRL), NOC_CTRL_WR_NONPOSTED);
 
+    // NoC 1's write buffer: only an expert pass's exchange post (exchange_send), on transaction ID 6.
+    noc_wr(0x100u, noc_rd(0x100u, 1u) | (1u << 16), 1u);
+    noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_MID), 0u, 1u);
+    noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_HI), noc_rd(NOC_ID_LOGICAL, 1u) & 0xFFFu, 1u);
+    noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), exchange_payload_id << 10, 1u);
+    noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_CTRL), NOC_CTRL_WR_NONPOSTED, 1u);
+    // And its peer buffer (peer_write, on ID 0), used across chips only.
+    if (MESH_SHARD_COUNT > MESH_PEER_COUNT) {
+        noc_wr(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_TARG_ADDR_MID), 0u, 1u);
+        noc_wr(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_TARG_ADDR_HI), noc_rd(NOC_ID_LOGICAL, 1u) & 0xFFFu, 1u);
+        noc_wr(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_RET_ADDR_MID), 0u, 1u);
+        noc_wr(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_PACKET_TAG), 0u, 1u);
+        noc_wr(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_CTRL), NOC_CTRL_WR_NONPOSTED, 1u);
+    }
+
     noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
     noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_LO), TT_L1_ATOMIC_RESULT_ADDR);
     noc_wr(noc_cmd_offset(NOC_ATOMIC_CMD_BUF, NOC_RET_ADDR_MID), 0u);
@@ -683,16 +718,16 @@ static StripsAhead mvmul_blocks_dram(DataFormat weights, DramRef weight, uint32_
     // Two strips can be outstanding; the third buffer belongs exclusively to compute.
     for (uint32_t block = ahead.count; block < 2u && block < block_count; ++block) {
         const uint32_t slot = buffer + block < 3u ? buffer + block : buffer + block - 3u;
-        mvmul_read_strip(weight, block * bytes, bytes, stage_base + slot * bytes, block);
+        mvmul_read_strip(weight, block * bytes, bytes, stage_base + slot * bytes, noc_id::blocking + block);
     }
     for (uint32_t block = 0; block < block_count; ++block) {
-        const uint32_t id = block & 1u;
+        const uint32_t id = noc_id::blocking + (block & 1u);
         // First ID 0 also completes the bias prefetch (and ID 2 a bias read ahead with the strips).
         if (block < ahead.count) {
-            noc_wait_outstanding_id(2u + block);
+            noc_wait_outstanding_id(noc_id::ahead + block);
         }
         if (block >= ahead.count || block == 0u) {
-            noc_wait_outstanding_id(block < ahead.count ? 0u : id);
+            noc_wait_outstanding_id(block < ahead.count ? noc_id::blocking : id);
         }
         uint32_t spare = buffer + 2u;
         if (spare >= 3u) {
@@ -704,7 +739,8 @@ static StripsAhead mvmul_blocks_dram(DataFormat weights, DramRef weight, uint32_
             if (!after.count) {
                 after.buffer = spare;
             }
-            mvmul_read_strip(next->weight, after.count * bytes, bytes, stage_base + spare * bytes, 2u + after.count);
+            mvmul_read_strip(next->weight, after.count * bytes, bytes, stage_base + spare * bytes,
+                             noc_id::ahead + after.count);
             ++after.count;
         }
         const uint32_t row = first_block + block;
@@ -740,7 +776,7 @@ static StripsAhead mvmul_bf16_read_ahead(const NextStrips &next, uint32_t column
     StripsAhead ahead = {0u, 0u};
     for (; ahead.count < 2u && ahead.count < next.blocks; ++ahead.count) {
         mvmul_read_strip(next.weight, ahead.count * columns * 32u, columns * 32u,
-                         TT_BF16_STAGE_L1_ADDR + ahead.count * columns * 32u, 2u + ahead.count);
+                         TT_BF16_STAGE_L1_ADDR + ahead.count * columns * 32u, noc_id::ahead + ahead.count);
     }
     return ahead;
 }
@@ -775,7 +811,8 @@ static StripsAhead mvmul_bf16_bias_dram(DramRef weight, DramRef bias, uint32_t c
 
 template<DataFormat output>
 static void mvmul_bf16_bias_read_ahead(DramRef bias, uint32_t row_blocks, uint32_t output_base) {
-    noc_read_to_l1_async_id(2u, bias.coord, bias.addr, output_base, mvmul_bf16_bias_bytes<output>(row_blocks));
+    noc_read_to_l1_async_id(noc_id::ahead, bias.coord, bias.addr, output_base,
+                            mvmul_bf16_bias_bytes<output>(row_blocks));
 }
 
 // Token groups: one weight strip against up to TT_MVMUL_ROWS_MAX tokens' inputs, eight a group. A group's inputs
@@ -1037,7 +1074,7 @@ template<bool four> static void mvmul_groups_pairs(DataFormat weights, uint32_t 
     wait_tensix(WAIT_PACK);
 }
 
-// Strip chains (prefill expert passes on three or more tiles of a shard's group, on 32 shards): with strip_chain
+// Strip chains (prefill expert passes on three or more tiles of a shard's group): with strip_chain
 // set, mvmul_groups_dram's BFP8 strips come from the tile before in the chain (TT_L1_CHAIN_UP_ADDR; the shard reads
 // them from DRAM) and, unless strip_chain_last, go on to the tile after (TT_L1_CHAIN_DOWN_ADDR). Each link counts
 // the strips it carried (strip_chain_up here, strip_chain_down at the tile before): its strip n goes into the
@@ -1063,7 +1100,7 @@ static void mvmul_groups_dram(DataFormat weights, DramRef weight, uint32_t colum
                               uint32_t block_count, const MvmulGroups &tokens, uint32_t output_block_bytes) {
     const uint32_t bytes = weights == DataFormat::BFP8 ? TT_BFP8_STRIP_BYTES : columns * 32u;
     const uint32_t stage_base = weights == DataFormat::BFP8 ? TT_BFP8_STAGE_L1_ADDR : TT_BF16_STAGE_L1_ADDR;
-    const bool chain = MESH_SHARD_COUNT > TT_GPT_OSS_KV_HEADS && weights == DataFormat::BFP8 && strip_chain;
+    const bool chain = weights == DataFormat::BFP8 && strip_chain;
     const uint32_t up = chain ? PHYS_RD32(TT_L1_CHAIN_UP_ADDR) : 0u;
     const uint32_t down = chain && !strip_chain_last ? PHYS_RD32(TT_L1_CHAIN_DOWN_ADDR) : 0u;
     const uint32_t first_up = strip_chain_up;
@@ -1085,7 +1122,7 @@ static void mvmul_groups_dram(DataFormat weights, DramRef weight, uint32_t colum
     }
     // A chain's shard reads its strips under NOC IDs 2 and 3, so the chain's waits for its writes (ID 0) don't wait
     // for them; the bias reads (ID 0) are waited for before the first strip, as ID 0's first wait does otherwise.
-    const uint32_t read_ids = down ? 2u : 0u;
+    const uint32_t read_ids = down ? noc_id::ahead : noc_id::blocking;
     for (uint32_t block = 0; !up && block < 2u && block < block_count; ++block) {
         const uint32_t slot = buffer + block < 3u ? buffer + block : buffer + block - 3u;
         mvmul_read_strip(weight, block * bytes, bytes, stage_base + slot * bytes, read_ids + block);
@@ -1095,9 +1132,7 @@ static void mvmul_groups_dram(DataFormat weights, DramRef weight, uint32_t colum
         const uint32_t strip = first_up + block;
         const uint32_t sent = first_down + block;
         if (up) {
-            while (int32_t(PHYS_RD32(TT_L1_CHAIN_ARRIVED_ADDR) - (strip + 1u)) < 0) {
-                FENCE();
-            }
+            l1_wait_reached(TT_L1_CHAIN_ARRIVED_ADDR, strip + 1u);
         } else {
             noc_wait_outstanding_id(id);
         }
@@ -1109,9 +1144,7 @@ static void mvmul_groups_dram(DataFormat weights, DramRef weight, uint32_t colum
             spare -= 3u;
         }
         if (down) {
-            while (int32_t(PHYS_RD32(TT_L1_CHAIN_CONSUMED_ADDR) - sent + 2u) < 0) {
-                FENCE();
-            }
+            l1_wait_reached(TT_L1_CHAIN_CONSUMED_ADDR, sent - 2u);
             const uint32_t src = stage_base + buffer * bytes;
             const uint32_t dst = stage_base + sent % 3u * bytes;
             for (uint32_t done = 0; done < bytes; done += TT_NOC_MAX_BULK_BYTES) {
@@ -1214,11 +1247,12 @@ static void group_gather_rows(const uint32_t *src, uint32_t slots, uint32_t firs
     }
 }
 
-// Puts `slots` (2 or more) BF16 vectors of TT_GPT_OSS_DIM values, src[s], into slots 0... of a token group at
-// group_base, all at once (group_gather_rows), in two halves of up to 96 rows (Dst holds 768 rows of them). A slot past
-// `slots` gets stale Dst rows, which only its own (unused) outputs read.
-static void group_store_gather(const uint32_t *src, uint32_t slots, uint32_t group_base) {
-    constexpr uint32_t rows = TT_GPT_OSS_DIM / TT_MVMUL_TILE_DIM;
+// Puts `slots` (2 or more) BF16 vectors of `columns` values (TT_GPT_OSS_DIM by default), src[s], into slots 0... of a
+// token group at group_base, all at once (group_gather_rows), up to 96 rows at a time (Dst holds 768 rows of them). A
+// slot past `slots` gets stale Dst rows, which only its own (unused) outputs read.
+static void group_store_gather(const uint32_t *src, uint32_t slots, uint32_t group_base,
+                               uint32_t columns = TT_GPT_OSS_DIM) {
+    const uint32_t rows = columns / TT_MVMUL_TILE_DIM;
     math_pack_config(DataFormat::BF16, DataFormat::BF16, DataFormat::BF16, false);
     pack_config(false, false, false);
     unpack0_config(DataFormat::BF16, 128u, 1u, 0u, false, true);
@@ -1229,8 +1263,9 @@ static void group_store_gather(const uint32_t *src, uint32_t slots, uint32_t gro
     cfg(57, 64u * 32u);                      // unpack0 destination Z stride: one chunk of Dst rows
     TTI_SETADCXX(1u, 127u, 0u);
     TTI_SETADC(4u, 1u, 1u, 0u);
-    group_gather_rows(src, slots, 0u, 96u);
-    group_gather_rows(src, slots, 96u, rows - 96u);
+    for (uint32_t first = 0; first < rows; first += 96u) {
+        group_gather_rows(src, slots, first, rows - first < 96u ? rows - first : 96u);
+    }
     TTI_SETADCXY(4u, 0u, 0u, 0u, 0u, 10u);
     TTI_SETADC(1u, 0u, 1u, 0u);
     TTI_SETADC(1u, 1u, 2u, 0u);
@@ -1382,14 +1417,57 @@ static void allgather_wait(uint32_t first, uint32_t count) {
             const uint32_t target = PHYS_RD32(at) + 1u;
 
             PHYS_WR32(at, target);
-            while (int32_t(PHYS_RD32(TT_L1_ALLGATHER_ARRIVE_ADDR + i * sizeof(uint32_t)) - target) < 0) {
-                FENCE();
-            }
+            l1_wait_reached(TT_L1_ALLGATHER_ARRIVE_ADDR + i * sizeof(uint32_t), target);
         }
     }
 }
 
-// A range to the other peers first...first + count - 1, without waiting; allgather_group_range's wait covers it.
+// A write to a local peer, the shorter way round its column: NoC 0 runs south (wrapping at 12 rows), NoC 1 north (its
+// command buffer NOC1_PEER_CMD_BUF, ID 0), for a gather among all of them (`all`) during a prefill command across chips
+// (peer_north); peer_writes_wait covers both. Decode, one chip and the K/V groups' sends keep NoC 0: none gained on
+// silicon (decode lost ~1%, the K/V sends ~0.8% of a prefill token).
+static bool peer_north;
+
+[[gnu::noinline]] static bool peer_write_north(uint32_t coord, uint32_t addr, uint32_t size) {
+    int32_t dy = int32_t(coord >> 6) - int32_t((noc_rd(NOC_ID_LOGICAL) & 0xFFFu) >> 6);
+    if (dy < 0) {
+        dy += 12;
+    }
+    if (dy <= 6) {
+        return false;
+    }
+    noc_wr(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_TARG_ADDR_LO), addr, 1u);
+    noc_wr(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_RET_ADDR_LO), addr, 1u);
+    noc_wr(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_RET_ADDR_HI), coord, 1u);
+    noc_wr(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_AT_LEN_BE), size, 1u);
+    noc_trigger(NOC1_PEER_CMD_BUF, 1u);
+    return true;
+}
+
+static void peer_write(uint32_t coord, uint32_t addr, uint32_t size, bool all) {
+    if (MESH_SHARD_COUNT == MESH_PEER_COUNT || !peer_north || !all || !peer_write_north(coord, addr, size)) {
+        noc_write_from_l1_async<true>(coord, addr, addr, size);
+    }
+}
+
+[[gnu::noinline]] static void peer_writes_wait_north() {
+    while (noc_rd(noc_cmd_offset(NOC1_PEER_CMD_BUF, NOC_CMD_CTRL), 1u) ||
+           (noc_rd(NOC_CMD_BUF_AVAIL, 1u) & 0xFFu) != 0x10u) {
+    }
+    while (noc_rd(NOC_COUNTER_BASE + (NOC_MST_REQS_OUTSTANDING_ID0 + noc_id::blocking) * sizeof(uint32_t), 1u) &
+           0xFFu) {
+    }
+}
+
+static void peer_writes_wait() {
+    noc_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
+    noc_wait_outstanding_id0();
+    if (MESH_SHARD_COUNT > MESH_PEER_COUNT && peer_north) {
+        peer_writes_wait_north();
+    }
+}
+
+// A range to the other peers first...first + count - 1, without waiting; peer_writes_wait covers it.
 static void allgather_group_send(uint32_t base, uint32_t offset, uint32_t bytes, uint32_t first, uint32_t count) {
     const uint32_t self = mesh_peer_index();
     for (uint32_t peer = first; peer < first + count; ++peer) {
@@ -1397,8 +1475,8 @@ static void allgather_group_send(uint32_t base, uint32_t offset, uint32_t bytes,
             const uint32_t at = base + offset + done;
             const uint32_t rest = bytes - done;
 
-            noc_write_from_l1_async<true>(mesh_peer_coord(peer), at, at,
-                                          rest < TT_NOC_MAX_BULK_BYTES ? rest : TT_NOC_MAX_BULK_BYTES);
+            peer_write(mesh_peer_coord(peer), at, rest < TT_NOC_MAX_BULK_BYTES ? rest : TT_NOC_MAX_BULK_BYTES,
+                       count == MESH_PEER_COUNT);
         }
     }
 }
@@ -1409,8 +1487,7 @@ static void allgather_group_send(uint32_t base, uint32_t offset, uint32_t bytes,
                                                     uint32_t count) {
     if (bytes) {
         allgather_group_send(base, offset, bytes, first, count);
-        noc_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
-        noc_wait_outstanding_id0();
+        peer_writes_wait();
     }
     const uint32_t self = mesh_peer_index();
     for (uint32_t peer = first; peer < first + count; ++peer) {
@@ -1441,12 +1518,11 @@ static void allgather_strided(uint32_t base, uint32_t stride, uint32_t pieces, c
             for (uint32_t piece = 0; piece < pieces; ++piece) {
                 const uint32_t at = base + piece * stride + offset[piece];
 
-                noc_write_from_l1_async<true>(coord, at, at, bytes[piece]);
+                peer_write(coord, at, bytes[piece], targets == MESH_PEER_COUNT);
             }
         }
     }
-    noc_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
-    noc_wait_outstanding_id0();
+    peer_writes_wait();
     allgather_barrier();
 }
 
@@ -1454,16 +1530,15 @@ static void allgather_strided(uint32_t base, uint32_t stride, uint32_t pieces, c
 // incoming staging buffer. Ready releases that buffer, not the live computation buffer.
 // Each chip's pieces * bytes must fit TT_PCIE_STAGE_BYTES; spans must be disjoint and
 // identically described by every peer on a chip. All chips use the same stride and pieces, staged one after another.
-// With `owners`, an incoming piece p goes to local peer p only, not to every peer.
+// With `owners`, an incoming piece p goes to local peer p % 8 only (at base + p / 8 * stride), not to every peer.
 // Peer BAR windows must use Default mode: the read-back fences payload completion before notification.
 // An exchange in two halves, with other work between that touches neither the exchange nor the pieces' bytes: a
 // courier posts the chip's pieces and their span (NOC ID 6, which nothing else waits on) and doesn't wait for them;
 // exchange_finish publishes them once they've drained, waits for the other chip's, fans them out and ends with the
 // barrier.
 // Prefill's expert passes use their own stage (`stage`), and send each piece to its owner tile on every peer
-// (ExchangeOwners) instead of the peer.
-static constexpr uint32_t exchange_payload_id = 6u;
-
+// (ExchangeOwners) instead of the peer. Their posts go on NoC 1 (`noc`), queued: the PCIe tile takes a post only as
+// fast as its link drains, so on NoC 0 the next pass's writes would wait behind it.
 struct ExchangeOwners {
     uint32_t column[TT_PREFILL_PASS_GROUPS_MAX]; // the piece's owner tile's column on every peer (0: the peer itself)
     uint32_t base[TT_PREFILL_PASS_GROUPS_MAX];   // where the piece goes there
@@ -1476,8 +1551,18 @@ struct ExchangeOwners {
 static uint32_t exchange_tag;
 static_assert(MODEL_EXPERT_COUNT < 0xFFu);
 
+// NoC 1's queued write of the post (its write buffer holds the tag and the source coordinate).
+static void exchange_post_noc1(uint32_t dst_coord, uint64_t dst_addr, uint32_t src_addr, uint32_t size) {
+    noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_TARG_ADDR_LO), src_addr, 1u);
+    noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_LO), uint32_t(dst_addr), 1u);
+    noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), uint32_t(dst_addr >> 32), 1u);
+    noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_HI), dst_coord, 1u);
+    noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_AT_LEN_BE), size, 1u);
+    noc_trigger(NOC_WRITE_CMD_BUF, 1u);
+}
+
 static void exchange_send(uint32_t base, uint32_t offset, uint32_t bytes, uint32_t stride, uint32_t pieces,
-                          uint32_t stage = TT_PCIE_STAGE_ADDR) {
+                          uint32_t stage = TT_PCIE_STAGE_ADDR, uint32_t noc = 0u) {
     const uint32_t chips = MESH_SHARD_COUNT / MESH_PEER_COUNT;
     if (chips == 1u) {
         return;
@@ -1487,27 +1572,34 @@ static void exchange_send(uint32_t base, uint32_t offset, uint32_t bytes, uint32
     state.sequence = seq;
     if (mesh_peer_index() + 1u < chips) {
         const uint64_t send = (uint64_t(state.send_hi) << 32) | state.send_lo;
-        while (int32_t(state.ready - (seq - 1u)) < 0) {
-            FENCE();
-        }
+        l1_wait_reached(TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, ready), seq - 1u);
         const uint32_t tag = bytes ? exchange_tag : 0xFFu;
         state.tag = tag;
         state.out_offset = offset;
         state.out_bytes = tag << 24 | bytes;
         FENCE_L1();
+        const uint64_t span = send + TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, in_offset);
+        const uint32_t out = TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, out_offset);
+        if (noc) {
+            for (uint32_t piece = 0; bytes && piece < pieces; ++piece) {
+                exchange_post_noc1(state.coord, send + stage + piece * bytes, base + piece * stride + offset, bytes);
+            }
+            exchange_post_noc1(state.coord, span, out, 8u);
+            return;
+        }
         noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), exchange_payload_id << 10);
         for (uint32_t piece = 0; bytes && piece < pieces; ++piece) {
             noc_write_from_l1_wide_async(state.coord, send + stage + piece * bytes, base + piece * stride + offset,
                                          bytes);
         }
-        noc_write_from_l1_wide_async(state.coord, send + TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, in_offset),
-                                     TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, out_offset), 8u);
+        noc_write_from_l1_wide_async(state.coord, span, out, 8u);
         noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_PACKET_TAG), 0u);
     }
 }
 
 static void exchange_finish(uint32_t base, uint32_t stride, uint32_t pieces, bool owners = false,
-                            uint32_t stage = TT_PCIE_STAGE_ADDR, const ExchangeOwners *tiles = nullptr) {
+                            uint32_t stage = TT_PCIE_STAGE_ADDR, const ExchangeOwners *tiles = nullptr,
+                            uint32_t noc = 0u) {
     const uint32_t peers = MESH_PEER_COUNT;
     const uint32_t chips = MESH_SHARD_COUNT / peers;
     if (chips == 1u) {
@@ -1519,7 +1611,7 @@ static void exchange_finish(uint32_t base, uint32_t stride, uint32_t pieces, boo
     if (courier) {
         const uint64_t send = (uint64_t(state.send_hi) << 32) | state.send_lo;
         // Drain payload and span before publishing the sequence to the same PCIe peer.
-        noc_wait_outstanding_id(exchange_payload_id);
+        noc_wait_outstanding_id(exchange_payload_id, noc);
         const uint64_t fence = send + TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, in_offset);
         noc_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_MID), uint32_t(fence >> 32));
         noc_read_to_l1(state.coord, uint32_t(fence), TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, out_offset),
@@ -1529,9 +1621,7 @@ static void exchange_finish(uint32_t base, uint32_t stride, uint32_t pieces, boo
         FENCE_L1();
         noc_write_from_l1_wide_async(state.coord, send + TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, in_sequence),
                                      TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, out_sequence), 4u);
-        while (int32_t(state.in_sequence - seq) < 0) {
-            FENCE();
-        }
+        l1_wait_reached(TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, in_sequence), seq);
         FENCE();
         const uint32_t in_offset = state.in_offset;
         const uint32_t in_bytes = state.in_bytes & 0xFFFFFFu;
@@ -1548,9 +1638,9 @@ static void exchange_finish(uint32_t base, uint32_t stride, uint32_t pieces, boo
                         const uint32_t column = tiles->column[piece];
                         noc_write_from_l1_async(column ? (coord & ~63u) | column : coord,
                                                 tiles->base[piece] + in_offset, stage + piece * in_bytes, in_bytes);
-                    } else if (!owners || piece == peer) {
-                        noc_write_from_l1_async(coord, base + piece * stride + in_offset, stage + piece * in_bytes,
-                                                in_bytes);
+                    } else if (!owners || piece % peers == peer) {
+                        noc_write_from_l1_async(coord, base + (owners ? piece / peers : piece) * stride + in_offset,
+                                                stage + piece * in_bytes, in_bytes);
                     }
                 }
             }
@@ -1578,11 +1668,173 @@ static void exchange_across_chips(uint32_t base, uint32_t offset, uint32_t bytes
 // Back-to-back norms (prefill's) alternate scalar_addr between two arrays: a peer can be one norm ahead, not two.
 // `next`, a BF16 matvec over the normalized vector, gets its first strips read during the norm's gathers.
 // `gathered`: across chips, the caller has gathered the input already.
-static StripsAhead rms_norm_to_bf16_vector(volatile float *input, DramRef weight, uint32_t output_base,
+// Its buffers by role: decode's are fixed (attention_norm_regions and the others above), prefill's per row
+// (prefill_norm_*). The input is an earlier stage's result.
+struct NormInput {};
+struct NormWeight {};
+struct NormScalars {};
+struct NormOutput {};
+
+// Decode's fixed buffers, stage by stage: each list holds the buffers live together during its stage (one whose bytes
+// a stage reads, writes or keeps for a later one), so a list may not hold two buffers that share L1 at different
+// times. Sizes are this image's (MESH_SHARD_COUNT). Through a whole token: the layer descriptors, the residual (with
+// the trailing group a residual addition packs), the position's RoPE tables and the PCIe stage peers' exchanges arrive
+// in.
+static constexpr l1::Region layer_descs = {TT_LAYER_DESC_L1_ADDR, (TT_GPT_OSS_MAX_LAYERS * TT_LAYER_DESC_BYTES), 16u};
+static constexpr l1::Region residual = {TT_MOE_RESIDUAL_L1_ADDR, (TT_GPT_OSS_DIM + 63u) * sizeof(float), 16u};
+static constexpr l1::Region rope_tables = {TT_ROPE_COS_L1_ADDR, TT_PREFILL_ROPE_BYTES, 64u};
+static constexpr l1::Region pcie_stage = {TT_PCIE_STAGE_ADDR, TT_PCIE_STAGE_BYTES + sizeof(TtPcieExchange), 16u};
+// A norm's own: the weights, the scalars (two sets), the BF16 output (the next matvec's input) and the SFPU partials.
+static constexpr l1::Region norm_weight = {TT_RMS_WEIGHT_L1_ADDR, TT_GPT_OSS_DIM * sizeof(float), 16u};
+static constexpr l1::Region norm_scalars = {TT_RMS_SCALAR_L1_ADDR, 2u * TT_MAX_SHARDS * sizeof(float), 16u};
+static constexpr l1::Region norm_output = {TT_MVMUL_B_L1_ADDR, TT_GPT_OSS_DIM * sizeof(uint16_t), 16u};
+static constexpr l1::Region norm_partials = {TT_RMS_PARTIAL_L1_ADDR, TT_RMS_PARTIALS * sizeof(float), 16u};
+// A BF16 matvec's strips in flight: `columns` wide, up to three.
+constexpr l1::Region bf16_strips(uint32_t columns, uint32_t strips) {
+    return {TT_BF16_STAGE_L1_ADDR, strips * columns * 32u, 16u};
+}
+static constexpr uint32_t decode_q_bytes = TT_QUERY_ROW_BLOCKS / MESH_SHARD_COUNT * TT_MVMUL_TILE_DIM * sizeof(float);
+static constexpr uint32_t decode_group_query_bytes = TT_GPT_OSS_QUERY_GROUP * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t);
+// With a spread cache (32 shards), each part's eight rows' save, two halves a quarter; otherwise none.
+static constexpr uint32_t decode_save_bytes =
+    MESH_SHARD_COUNT > TT_GPT_OSS_KV_HEADS ? 2u * (TT_KV_MAX_PIECES * TT_ATTENTION_PARTIAL_BYTES) : 0u;
+
+// The token's embedding row (BF16), widened into the residual.
+static constexpr l1::Region embedding_regions[] = {
+    layer_descs, residual, rope_tables, pcie_stage, {TT_RMS_WEIGHT_L1_ADDR, TT_GPT_OSS_DIM * sizeof(uint16_t), 16u},
+};
+// The attention norm, with Q's, K's and V's biases and Q's first two strips read meanwhile.
+static constexpr l1::Region attention_norm_regions[] = {
+    layer_descs,
+    residual,
+    rope_tables,
+    pcie_stage,
+    norm_weight,
+    norm_scalars,
+    norm_output,
+    norm_partials,
+    {TT_ATTENTION_QUERY_F32_L1_ADDR, decode_q_bytes, 16u},
+    {TT_ATTENTION_KEY_F32_L1_ADDR, TT_GPT_OSS_HEAD_SIZE * sizeof(float), 16u},
+    {TT_ATTENTION_VALUE_L1_ADDR, TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t), 16u},
+    bf16_strips(TT_GPT_OSS_DIM, 2u),
+};
+// Q, K and V (FP32 Q and K, BF16 V; with a spread cache the KV head group's pieces gathered), roped into the BF16
+// query and key.
+static constexpr l1::Region attention_inputs_regions[] = {
+    layer_descs,
+    residual,
+    rope_tables,
+    pcie_stage,
+    norm_output,
+    bf16_strips(TT_GPT_OSS_DIM, 3u),
+    {TT_ATTENTION_QUERY_F32_L1_ADDR, decode_q_bytes, 16u},
+    {TT_ATTENTION_QUERY_L1_ADDR, decode_group_query_bytes, 16u},
+    {TT_ATTENTION_KEY_F32_L1_ADDR, TT_GPT_OSS_HEAD_SIZE * sizeof(float), 16u},
+    {TT_ATTENTION_KEY_L1_ADDR, TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t), 16u},
+    {TT_ATTENTION_VALUE_L1_ADDR, TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t), 16u},
+};
+// An attention pass's own (decode's and prefill's): the sinks, a chunk's keys and values, the scores' packed blocks,
+// their softmax weights, the scores and the statistics pattern.
+static constexpr l1::Region attention_sinks = {TT_ATTENTION_SINK_L1_ADDR, TT_GPT_OSS_QUERY_HEADS * sizeof(uint16_t),
+                                               16u};
+static constexpr l1::Region key_chunk = {TT_ATTENTION_KEY_CHUNK_L1_ADDR,
+                                         (TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_ATTENTION_CACHE_ROW_BYTES), 16u};
+static constexpr l1::Region value_chunk = {TT_ATTENTION_VALUE_CHUNK_L1_ADDR,
+                                           (TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_ATTENTION_CACHE_ROW_BYTES), 16u};
+static constexpr l1::Region attention_dot = {TT_ATTENTION_DOT_L1_ADDR,
+                                             TT_GPT_OSS_QUERY_GROUP * TT_ATTENTION_BLOCK_TOKENS * sizeof(float), 16u};
+static constexpr l1::Region attention_p = {
+    TT_ATTENTION_P_L1_ADDR, TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_GPT_OSS_QUERY_GROUP * sizeof(uint16_t), 16u};
+static constexpr l1::Region attention_scores = {
+    TT_ATTENTION_SCORE_L1_ADDR, TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_GPT_OSS_QUERY_GROUP * sizeof(float), 16u};
+static constexpr l1::Region attention_stats = {TT_ATTENTION_STATS_L1_ADDR,
+                                               TT_ATTENTION_ROWS_MAX * TT_ATTENTION_BLOCK_TOKENS * sizeof(float), 16u};
+// A token's attention pass: its query faces, the sinks, a chunk's keys and values, the scores and their softmax, the
+// statistics, the saves (spread caches) and the gathered output.
+static constexpr l1::Region attention_regions[] = {
+    layer_descs,
+    residual,
+    rope_tables,
+    pcie_stage,
+    {TT_ATTENTION_QUERY_L1_ADDR, decode_group_query_bytes, 16u},
+    {TT_ATTENTION_QUERY_FACE_L1_ADDR, TT_ATTENTION_QUERY_FACE_BYTES, 16u},
+    attention_sinks,
+    key_chunk,
+    value_chunk,
+    attention_dot,
+    attention_p,
+    attention_scores,
+    attention_stats,
+    {TT_ATTENTION_OUTPUT_SAVE_L1_ADDR, decode_save_bytes, 16u},
+    {TT_ATTENTION_OUT_L1_ADDR, TT_GPT_OSS_QUERY_WIDTH * sizeof(uint16_t), 16u},
+};
+// The output gather with the projection's bias and first strips read meanwhile, then the projection.
+static constexpr l1::Region output_projection_regions[] = {
+    layer_descs,
+    residual,
+    rope_tables,
+    pcie_stage,
+    {TT_ATTENTION_OUT_L1_ADDR, TT_GPT_OSS_QUERY_WIDTH * sizeof(uint16_t), 16u},
+    {TT_MOE_PROJECTED_L1_ADDR, (TT_GPT_OSS_DIM + 63u) * sizeof(float), 16u},
+    bf16_strips(TT_GPT_OSS_QUERY_WIDTH, 3u),
+};
+// The post-attention norm, with the router's bias and first strips read meanwhile, then the router.
+static constexpr l1::Region router_regions[] = {
+    layer_descs,
+    residual,
+    rope_tables,
+    pcie_stage,
+    norm_weight,
+    norm_scalars,
+    norm_output,
+    norm_partials,
+    {TT_BF16_MVMUL_OUT_L1_ADDR, MODEL_EXPERT_COUNT * sizeof(float), 16u},
+    bf16_strips(TT_GPT_OSS_DIM, 3u),
+};
+// The experts: each one's gate and up (the down biases already in their outputs), SwiGLU into the hidden vectors, the
+// down projections.
+static constexpr l1::Region expert_regions[] = {
+    layer_descs,
+    residual,
+    rope_tables,
+    pcie_stage,
+    norm_output,
+    {TT_SWIGLU_GATE_L1_ADDR, TT_SWIGLU_EXPERT_BYTES, 16u},
+    {TT_SWIGLU_UP_L1_ADDR, TT_SWIGLU_EXPERT_BYTES, 16u},
+    {TT_BFP8_STAGE_L1_ADDR, 3u * TT_BFP8_STRIP_BYTES, 16u},
+    {TT_MOE_HIDDEN_L1_ADDR, 4u * TT_SWIGLU_OUTPUT_BYTES, 16u},
+    {TT_MOE_DOWN4_L1_ADDR, 4u * TT_MOE_DOWN4_EXPERT_BYTES, 16u},
+};
+// The output norm and the LM head, a chunk of logits at a time.
+static constexpr l1::Region final_logits_regions[] = {
+    layer_descs,
+    residual,
+    pcie_stage,
+    norm_weight,
+    norm_scalars,
+    norm_output,
+    norm_partials,
+    {TT_BF16_MVMUL_OUT_L1_ADDR, TT_SWIGLU_GATE_L1_ADDR - TT_BF16_MVMUL_OUT_L1_ADDR, 16u},
+    bf16_strips(TT_GPT_OSS_DIM, 3u),
+};
+// bad_region() gives the first misaligned or overlapping region's position (from 1) in its list.
+static_assert(l1::bad_region(embedding_regions) == 0u);
+static_assert(l1::bad_region(attention_norm_regions) == 0u);
+static_assert(l1::bad_region(attention_inputs_regions) == 0u);
+static_assert(l1::bad_region(attention_regions) == 0u);
+static_assert(l1::bad_region(output_projection_regions) == 0u);
+static_assert(l1::bad_region(router_regions) == 0u);
+static_assert(l1::bad_region(expert_regions) == 0u);
+static_assert(l1::bad_region(final_logits_regions) == 0u);
+
+static StripsAhead rms_norm_to_bf16_vector(volatile float *input_addr, DramRef weight_ref, uint32_t output_base,
                                            uint32_t scalar_addr, const NextStrips *next, bool gathered = false,
-                                           uint32_t weight_l1 = TT_RMS_WEIGHT_L1_ADDR) {
-    volatile float *partials = (volatile float *)TT_RMS_PARTIAL_L1_ADDR;
-    volatile float *scalars = (volatile float *)scalar_addr;
+                                           uint32_t weight_addr = TT_RMS_WEIGHT_L1_ADDR) {
+    auto input = l1::ready(l1::Buf<NormInput, float>{(uint32_t)input_addr});
+    const l1::Buf<NormWeight, float> weight_l1 = {weight_addr};
+    const l1::Buf<NormScalars, float> scalars = {scalar_addr};
+    const l1::Buf<NormOutput, uint16_t> output = {output_base};
+    const l1::Dram<float> weight = {weight_ref.coord, weight_ref.addr};
     const uint32_t shard = mesh_shard_index();
     const uint32_t shard_count = MESH_SHARD_COUNT;
     const uint32_t peers = MESH_PEER_COUNT;
@@ -1594,8 +1846,7 @@ static StripsAhead rms_norm_to_bf16_vector(volatile float *input, DramRef weight
     const uint32_t elements = multichip ? TT_GPT_OSS_DIM : residual_elements(local, peers);
     static_assert(TT_GPT_OSS_DIM * sizeof(float) <= TT_PCIE_STAGE_BYTES);
     // Keep the weight read out of the gather's ID 0 completion waits.
-    noc_read_to_l1_async_id(1u, weight.coord, weight.addr + first * sizeof(float), weight_l1 + first * sizeof(float),
-                            elements * sizeof(float));
+    auto weight_read = noc_read_to_l1_async_id<noc_id::second>(weight.slice(first), weight_l1.slice(first, elements));
     const StripsAhead ahead = next ? mvmul_bf16_read_ahead(*next, TT_GPT_OSS_DIM) : StripsAhead{0u, 0u};
     if (multichip && !gathered) {
         const uint32_t owned_first = residual_first(shard, shard_count);
@@ -1603,31 +1854,26 @@ static StripsAhead rms_norm_to_bf16_vector(volatile float *input, DramRef weight
         const uint32_t chip_first = shard - local;
         const uint32_t chip_begin = residual_first(chip_first, shard_count);
         const uint32_t chip_end = residual_first(chip_first + peers, shard_count);
-        allgather_range((uint32_t)input, owned_first * sizeof(float), owned_elements * sizeof(float));
-        exchange_across_chips((uint32_t)input, chip_begin * sizeof(float), (chip_end - chip_begin) * sizeof(float), 0u,
-                              1u);
+        allgather_range(input.slice(owned_first, owned_elements));
+        exchange_across_chips(input.slice(chip_begin, chip_end - chip_begin));
     }
-    sfpu_sum_of_squares((uint32_t)input + first * sizeof(float), elements);
-    FENCE(); // BRISC reads the partial sum just written by the packer.
-    float sum = partials[0];
+    const auto partials = sfpu_sum_of_squares(input.slice(first, elements));
+    float sum = view(partials)[0];
     if (!multichip) {
-        scalars[local] = sum;
-        FENCE_L1();
-        allgather_range(scalar_addr, local * sizeof(float), sizeof(float));
-        FENCE();
+        const auto mine = publish(store(scalars, local, sum));
+        const l1::View<NormScalars, float> all = view(allgather_range(mine));
         sum = 0.0f;
         for (uint32_t i = 0; i < peers; ++i) {
-            sum += scalars[i];
+            sum += all[i];
         }
     }
     const float mean = sum * (1.0f / float(TT_GPT_OSS_DIM));
     const float scale = rsqrt_approx(mean + 1.0e-5f);
 
-    noc_wait_outstanding_id(1u);
-    sfpu_scale_to_bf16((uint32_t)input + first * sizeof(float), weight_l1 + first * sizeof(float),
-                       output_base + first * sizeof(uint16_t), std::bit_cast<uint32_t>(scale), elements);
+    const auto weight_in = noc_wait_outstanding_id(weight_read);
+    const auto out = sfpu_scale_to_bf16(input.slice(first, elements), weight_in, output.slice(first, elements), scale);
     if (!multichip) {
-        allgather_range(output_base, first * sizeof(uint16_t), elements * sizeof(uint16_t));
+        allgather_range(out);
     }
     return ahead;
 }
@@ -1798,7 +2044,8 @@ static StripsAhead moe_hidden(volatile uint32_t *desc, const uint32_t *expert_in
     for (uint32_t i = 0; i < 4u; ++i) {
         DramRef bias = down_bias;
         bias.addr += expert_index[i] * TT_GPT_OSS_DIM * sizeof(uint16_t);
-        mvmul_bfp8_bias_read(bias, TT_MOE_DOWN4_L1_ADDR + i * TT_MOE_DOWN4_EXPERT_BYTES, down_first, down_count, 2u);
+        mvmul_bfp8_bias_read(bias, TT_MOE_DOWN4_L1_ADDR + i * TT_MOE_DOWN4_EXPERT_BYTES, down_first, down_count,
+                             noc_id::ahead);
     }
     for (uint32_t selected = 0; selected < 4u; ++selected) {
         const uint32_t first_block = slice[selected].first;
@@ -1816,9 +2063,9 @@ static StripsAhead moe_hidden(volatile uint32_t *desc, const uint32_t *expert_in
         up_bias_ref.addr += bias_offset;
         mvmul_bfp8_setup();
         // The previous expert's SwiGLU has read the gate array, so its bias goes in now, behind any strips read ahead.
-        mvmul_bfp8_bias_read(bias, TT_SWIGLU_GATE_L1_ADDR, first_block, block_count, 0u);
+        mvmul_bfp8_bias_read(bias, TT_SWIGLU_GATE_L1_ADDR, first_block, block_count, noc_id::blocking);
         // Up's bias completes with its first strip read ahead (ID 2).
-        mvmul_bfp8_bias_read(up_bias_ref, TT_SWIGLU_UP_L1_ADDR, first_block, block_count, 2u);
+        mvmul_bfp8_bias_read(up_bias_ref, TT_SWIGLU_UP_L1_ADDR, first_block, block_count, noc_id::ahead);
         ahead = mvmul_blocks_dram(DataFormat::BFP8, gate, TT_SWIGLU_GATE_L1_ADDR, TT_GPT_OSS_DIM, first_block,
                                   block_count, TT_MVMUL_B_L1_ADDR, 32u, ahead, &next);
         const DramRef up = next.weight;
@@ -2176,27 +2423,29 @@ static void attention_scores_maxima(uint32_t base, uint32_t full_blocks, uint32_
 // The chunk's blocks from `first_block` to `blocks` of the scores from Dst row `base`, past what the SFPU maxima took
 // in: the positions past each row's `tokens` get the lowest score, so that softmax gives them P = 0, and the scores go
 // back to Dst for the maxima.
+// The packer's scores, which BRISC masks and the unpacker reads back.
+struct AttentionScores {};
+
 [[gnu::noinline]] static void attention_scores_partial(const uint32_t *tokens, uint32_t first_block, uint32_t blocks,
                                                        uint32_t base) {
-    volatile float *scores = (volatile float *)TT_ATTENTION_SCORE_L1_ADDR;
+    const auto scores = l1::write(l1::ready(l1::Buf<AttentionScores, float>{TT_ATTENTION_SCORE_L1_ADDR}));
 
-    FENCE(); // BRISC reads scores just written by the packer.
     for (uint32_t block = first_block; block < blocks; ++block) {
-        volatile float *block_scores = scores + block * TT_GPT_OSS_QUERY_GROUP * TT_ATTENTION_BLOCK_TOKENS;
+        const auto block_scores = scores + block * TT_GPT_OSS_QUERY_GROUP * TT_ATTENTION_BLOCK_TOKENS;
         const uint32_t first = block * TT_ATTENTION_BLOCK_TOKENS;
 
         for (uint32_t row = 0; row < TT_GPT_OSS_QUERY_GROUP; ++row) {
             const uint32_t remaining = tokens[row] > first ? tokens[row] - first : 0u;
-            volatile float *lanes = block_scores + row * TT_ATTENTION_BLOCK_TOKENS;
+            const auto lanes = block_scores + row * TT_ATTENTION_BLOCK_TOKENS;
 
             for (uint32_t lane = remaining; lane < TT_ATTENTION_BLOCK_TOKENS; ++lane) {
                 lanes[lane] = -__FLT_MAX__;
             }
         }
     }
-    FENCE_L1(); // The unpacker reads the masked scores.
+    const auto masked = publish(scores);
     setup_f32_sfpu<DataFormat::FP32>();
-    set_base_cfg(L1Base::Unpack0, TT_ATTENTION_SCORE_L1_ADDR);
+    set_base_cfg(L1Base::Unpack0, masked);
     TTI_SETADCXX(1u, attention_block_values - 1u, 0u);
     for (uint32_t block = first_block; block < blocks; ++block) {
         unpack_f32_to_dst_block(2u * block, base + block * TT_GPT_OSS_QUERY_GROUP); // 64-value units
@@ -2475,8 +2724,13 @@ static uint32_t attention_save_addr(uint32_t group, uint32_t quarter, uint32_t g
 
 // The pass's rows' softmax state into Dst (one statistics block per eight rows, attention_stats_row on): each row's
 // maximum in the even columns and its denominator in the odd ones.
+// A pass's statistics on their way through L1: the pattern BRISC writes for the unpacker (attention_stats_load), and
+// the block the packer writes for BRISC (attention_stats_read).
+struct AttentionPattern {};
+struct AttentionPacked {};
+
 [[gnu::noinline]] static void attention_stats_load(const float *maximum, const float *denominator, uint32_t groups) {
-    volatile float *pattern = (volatile float *)TT_ATTENTION_STATS_L1_ADDR;
+    const auto pattern = l1::write(l1::Buf<AttentionPattern, float>{TT_ATTENTION_STATS_L1_ADDR});
 
     for (uint32_t row = 0; row < groups * TT_GPT_OSS_QUERY_GROUP; ++row) {
         const float m = maximum[row];
@@ -2488,9 +2742,9 @@ static uint32_t attention_save_addr(uint32_t group, uint32_t quarter, uint32_t g
             pattern[row * TT_ATTENTION_BLOCK_TOKENS + lane + 1u] = d;
         }
     }
-    FENCE_L1(); // The unpacker reads the pattern.
+    const auto loaded = publish(pattern);
     setup_f32_sfpu<DataFormat::FP32>();
-    set_base_cfg(L1Base::Unpack0, TT_ATTENTION_STATS_L1_ADDR);
+    set_base_cfg(L1Base::Unpack0, loaded);
     TTI_SETADCXX(1u, attention_block_values - 1u, 0u);
     for (uint32_t group = 0; group < groups; ++group) {
         unpack_f32_to_dst_block(2u * group, attention_stats_row + group * TT_GPT_OSS_QUERY_GROUP); // 64-value units
@@ -2500,8 +2754,6 @@ static uint32_t attention_save_addr(uint32_t group, uint32_t quarter, uint32_t g
 
 // Eight rows' maxima and denominators from their statistics block at Dst row `stats`.
 [[gnu::noinline]] static void attention_stats_read(uint32_t stats, float *maximum, float *denominator) {
-    const volatile float *packed = (const volatile float *)TT_ATTENTION_DOT_L1_ADDR;
-
     math_pack_config(DataFormat::BF16, DataFormat::BF16, DataFormat::FP32, true);
     pack_config(true, true, false);
     pack_source_y_stride(64u);
@@ -2509,7 +2761,7 @@ static uint32_t attention_save_addr(uint32_t group, uint32_t quarter, uint32_t g
     tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, stats));
     TTI_STALLWAIT(STALL_PACK, WAIT_SFPU);
     pack_row_groups(2u);
-    FENCE(); // BRISC reads the packed statistics.
+    const auto packed = view(l1::ready(l1::Buf<AttentionPacked, float>{TT_ATTENTION_DOT_L1_ADDR}));
     for (uint32_t row = 0; row < TT_GPT_OSS_QUERY_GROUP; ++row) {
         maximum[row] = packed[row * TT_ATTENTION_BLOCK_TOKENS];
         denominator[row] = packed[row * TT_ATTENTION_BLOCK_TOKENS + 1u];
@@ -2679,10 +2931,11 @@ static void attention_pass(const KvCache &cache, uint32_t sink_first, uint32_t h
                 // V's read (ID 1) runs behind K's (ID 0) during the scores; the chunk-start wait freed its buffer.
                 // After the first chunk, K's read was issued when the previous chunk's scores were done.
                 if (chunk == 0u) {
-                    attention_load_blocks(cache, 0u, quarter, 0u, chunk_blocks, TT_ATTENTION_KEY_CHUNK_L1_ADDR, 0u);
+                    attention_load_blocks(cache, 0u, quarter, 0u, chunk_blocks, TT_ATTENTION_KEY_CHUNK_L1_ADDR,
+                                          noc_id::blocking);
                 }
                 attention_load_blocks(cache, cache.value_offset, quarter, chunk / TT_ATTENTION_BLOCK_TOKENS,
-                                      chunk_blocks, TT_ATTENTION_VALUE_CHUNK_L1_ADDR, 1u);
+                                      chunk_blocks, TT_ATTENTION_VALUE_CHUNK_L1_ADDR, noc_id::second);
                 noc_wait_outstanding_id0();
             }
             // Rows end in order, so the first row's full blocks are every row's.
@@ -2706,7 +2959,7 @@ static void attention_pass(const KvCache &cache, uint32_t sink_first, uint32_t h
                 wait_tensix(WAIT_UNPACK0);
                 attention_load_blocks(cache, 0u, quarter, next / TT_ATTENTION_BLOCK_TOKENS,
                                       attention_blocks(attention_score_chunk_count(next, last_count)),
-                                      TT_ATTENTION_KEY_CHUNK_L1_ADDR, 0u);
+                                      TT_ATTENTION_KEY_CHUNK_L1_ADDR, noc_id::blocking);
             }
             sfpu_attention_softmax(stats, chunk_count, second);
             second = pair;
@@ -2717,7 +2970,7 @@ static void attention_pass(const KvCache &cache, uint32_t sink_first, uint32_t h
                 attention_rescale_running();
             }
             if (!loaded) {
-                noc_wait_outstanding_id(1u);
+                noc_wait_outstanding_id(noc_id::second);
                 loaded = true;
             }
             attention_values_chunk(blocks);
@@ -2918,12 +3171,17 @@ static void attention_stage_token(const AttentionShard &a, bool spread) {
     }
 }
 
-// The layer's attention sinks, read under ID 1 while the queries, keys and values are computed; attention_tokens waits.
-static void attention_sinks_read(volatile uint32_t *desc) {
-    const DramRef sinks = desc_dram_ref(desc, TT_LAYER_REF_ATTENTION_SINKS);
+// The layer's attention sinks (BF16, one a query head), read while the queries, keys and values are computed; the
+// stage that attends waits for the read it is handed.
+struct AttentionSinks {};
+using SinksRead = l1::Pending<noc_id::second, AttentionSinks, uint16_t>;
 
-    noc_read_to_l1_async_id(1u, sinks.coord, sinks.addr, TT_ATTENTION_SINK_L1_ADDR,
-                            TT_GPT_OSS_QUERY_HEADS * sizeof(uint16_t));
+static SinksRead attention_sinks_read(volatile uint32_t *desc) {
+    const DramRef sinks = desc_dram_ref(desc, TT_LAYER_REF_ATTENTION_SINKS);
+    const l1::Buf<AttentionSinks, uint16_t> sinks_l1 = {TT_ATTENTION_SINK_L1_ADDR};
+
+    return noc_read_to_l1_async_id<noc_id::second>(l1::Dram<uint16_t>{sinks.coord, sinks.addr},
+                                                   sinks_l1.slice(0u, TT_GPT_OSS_QUERY_HEADS));
 }
 
 // A decode token's second half of this shard's quarter to its helper (attention_helper): the staged query faces and
@@ -2951,17 +3209,37 @@ static uint32_t attention_helper_start(volatile uint32_t *desc, uint32_t count, 
     return sequence;
 }
 
-// The helper tiles a shard has (32 shards; the partner is helper 0).
+// The helper tiles a shard has (the partner is helper 0).
 static uint32_t prefill_helpers() {
-    return MESH_SHARD_COUNT > TT_GPT_OSS_KV_HEADS ? PHYS_RD32(TT_L1_HELPER_COUNT_ADDR) : 0u;
+    return PHYS_RD32(TT_L1_HELPER_COUNT_ADDR);
 }
 
 // Each helper's last task's sequence number (on a shard).
 static uint32_t prefill_helper_sequence[TT_MAX_HELPERS];
 
 static uint32_t prefill_helper_done(uint32_t helper) {
-    return PHYS_RD32(TT_L1_PREFILL_PARTNER_DONE_ADDR + helper * sizeof(uint32_t));
+    return TT_L1_PREFILL_PARTNER_DONE_ADDR + helper * sizeof(uint32_t);
 }
+
+// A prefill task's words, named for its poster and the helper alike: the sequence number (sent last), the kind (0 or
+// 1 an expert pass's inputs or down projections, with flags from bit 8; 2 attention; 3 K and V; 4 attention's
+// combines), the layer descriptor, then the kind's words, in order.
+namespace prefill_word {
+constexpr uint32_t sequence = 0u, kind = 1u, desc = 2u;
+namespace attention { // kind 2
+constexpr uint32_t tokens = 3u, first = 4u, first_count = 5u, sink_first = 6u, end = 7u;
+} // namespace attention
+namespace combine { // kind 4
+constexpr uint32_t tokens = 3u, first = 4u, first_count = 5u, head_first = 6u, heads = 7u, output = 8u, end = 9u;
+} // namespace combine
+namespace kv { // kind 3; a DramRef in two words, coord then addr
+constexpr uint32_t count = 3u, k_weight = 4u, k_bias = 6u, v_weight = 8u, v_bias = 10u, key = 12u, value = 13u;
+} // namespace kv
+namespace pass { // kinds 0 and 1; from `rows` on, row << 2 | rank of each of the task's rows
+constexpr uint32_t expert = 3u, count = 4u, stage = 5u, stage_coord = 6u, stage_src = 7u, rows = 8u;
+} // namespace pass
+} // namespace prefill_word
+static_assert(prefill_word::kv::value < TT_PREFILL_TASK_WORDS);
 
 // Prefill tasks to this shard's helpers (prefill_partner_task), one at a time a helper: prefill_partner_words waits for
 // the helper to finish its last and returns the task words to fill from 1 on; prefill_partner_send sends them and
@@ -2970,9 +3248,7 @@ static uint32_t prefill_helper_done(uint32_t helper) {
 // prefill_partner_wait waits for the helper to report it. The words are staged in this shard's own task block, free
 // again once a send returns.
 static volatile uint32_t *prefill_partner_words(uint32_t helper = 0u) {
-    while (prefill_helper_done(helper) != prefill_helper_sequence[helper]) {
-        FENCE();
-    }
+    l1_wait_equal(prefill_helper_done(helper), prefill_helper_sequence[helper]);
     return (volatile uint32_t *)TT_L1_PREFILL_TASK_ADDR;
 }
 
@@ -2989,17 +3265,15 @@ static volatile uint32_t *prefill_partner_words(uint32_t helper = 0u) {
     // The words (and bytes) land before the sequence number does.
     noc_write_from_l1(partner, TT_L1_PREFILL_TASK_ADDR + 4u, TT_L1_PREFILL_TASK_ADDR + 4u, last * sizeof(uint32_t));
     const uint32_t sequence = ++prefill_helper_sequence[helper];
-    task[0] = sequence;
-    while (task[0] != sequence) {
+    task[prefill_word::sequence] = sequence;
+    while (task[prefill_word::sequence] != sequence) {
     }
     noc_write_from_l1(partner, TT_L1_PREFILL_TASK_ADDR, TT_L1_PREFILL_TASK_ADDR, sizeof(uint32_t));
     return sequence;
 }
 
 static void prefill_partner_wait(uint32_t sequence, uint32_t helper = 0u) {
-    while (int32_t(prefill_helper_done(helper) - sequence) < 0) {
-        FENCE();
-    }
+    l1_wait_reached(prefill_helper_done(helper), sequence);
 }
 
 // A prefill batch's tokens first...end - 1 of a full-attention pass to helper `helper` of this shard
@@ -3009,30 +3283,41 @@ static void prefill_partner_wait(uint32_t sequence, uint32_t helper = 0u) {
                                                              uint32_t end, uint32_t first_count, uint32_t sink_first,
                                                              uint32_t helper) {
     volatile uint32_t *task = prefill_partner_words(helper);
-    task[1] = 2u;
-    task[2] = uint32_t(desc);
-    task[3] = tokens;
-    task[4] = first;
-    task[5] = first_count;
-    task[6] = sink_first;
-    task[7] = end;
-    return prefill_partner_send(7u, end, attention_faces(first * TT_GPT_OSS_QUERY_GROUP),
+    task[prefill_word::kind] = 2u;
+    task[prefill_word::desc] = uint32_t(desc);
+    task[prefill_word::attention::tokens] = tokens;
+    task[prefill_word::attention::first] = first;
+    task[prefill_word::attention::first_count] = first_count;
+    task[prefill_word::attention::sink_first] = sink_first;
+    task[prefill_word::attention::end] = end;
+    return prefill_partner_send(prefill_word::attention::end, end, attention_faces(first * TT_GPT_OSS_QUERY_GROUP),
                                 (end - first) * TT_ATTENTION_QUERY_FACE_BYTES, helper);
 }
 
 // On a helper: the task's tokens first...end - 1 for its shard's quarter (the shard's piece), their saves into the
-// shard's at the batch's layout.
+// shard's at the batch's layout; on one chip (a whole KV head's cache) their outputs into the shard's prefill attention
+// output.
 [[gnu::cold]] static void prefill_partner_attention(const volatile uint32_t *task, uint32_t worker) {
-    volatile uint32_t *desc = (volatile uint32_t *)task[2];
-    const uint32_t tokens = task[3];
-    const uint32_t kept = task[4];
-    const uint32_t end = task[7];
+    volatile uint32_t *desc = (volatile uint32_t *)task[prefill_word::desc];
+    const uint32_t tokens = task[prefill_word::attention::tokens];
+    const uint32_t kept = task[prefill_word::attention::first];
+    const uint32_t end = task[prefill_word::attention::end];
     const uint32_t quarter = mesh_shard_index() % (MESH_SHARD_COUNT / TT_GPT_OSS_KV_HEADS);
-    attention_sinks_read(desc);
-    noc_wait_outstanding_id(1u);
+    SinksRead sinks = attention_sinks_read(desc);
+    noc_wait_outstanding_id(sinks);
     FENCE(); // BRISC reads the sinks in attention_pass.
-    attention_pass(attention_cache(desc), task[6], TT_GPT_OSS_QUERY_GROUP, end - kept, task[5] + kept, 0u, quarter,
-                   kept * TT_GPT_OSS_QUERY_GROUP, false, 0u, tokens);
+    if (MESH_SHARD_COUNT <= TT_GPT_OSS_KV_HEADS) {
+        const uint32_t row_bytes = TT_GPT_OSS_QUERY_GROUP * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t);
+        const uint32_t output = TT_PREFILL_ATTENTION_OUT_L1_ADDR + kept * row_bytes;
+        attention_pass(attention_cache(desc), task[prefill_word::attention::sink_first], TT_GPT_OSS_QUERY_GROUP,
+                       end - kept, task[prefill_word::attention::first_count] + kept, output, 0u,
+                       kept * TT_GPT_OSS_QUERY_GROUP);
+        noc_write_from_l1_async(worker, output, output, (end - kept) * row_bytes);
+        return;
+    }
+    attention_pass(attention_cache(desc), task[prefill_word::attention::sink_first], TT_GPT_OSS_QUERY_GROUP, end - kept,
+                   task[prefill_word::attention::first_count] + kept, 0u, quarter, kept * TT_GPT_OSS_QUERY_GROUP, false,
+                   0u, tokens);
     const uint32_t save = attention_save_addr(kept, quarter, tokens);
     const uint32_t bytes = (end - kept) * TT_ATTENTION_PARTIAL_BYTES;
     for (uint32_t done = 0; done < bytes; done += TT_NOC_MAX_BULK_BYTES) {
@@ -3041,22 +3326,86 @@ static void prefill_partner_wait(uint32_t sequence, uint32_t helper = 0u) {
     }
 }
 
+// A prefill batch's tokens first...end - 1 of a full-attention pass to helper `helper` to combine (kind 4: the layer,
+// the batch's tokens, first, first_count, the shard's heads, the output, end), once the KV head group's quarters are
+// in the shard's saves; the same tokens the helper attended.
+[[gnu::cold]] static uint32_t prefill_partner_combine_post(volatile uint32_t *desc, uint32_t tokens, uint32_t first,
+                                                           uint32_t end, uint32_t first_count, uint32_t head_first,
+                                                           uint32_t heads, uint32_t output, uint32_t helper) {
+    volatile uint32_t *task = prefill_partner_words(helper);
+    task[prefill_word::kind] = 4u;
+    task[prefill_word::desc] = uint32_t(desc);
+    task[prefill_word::combine::tokens] = tokens;
+    task[prefill_word::combine::first] = first;
+    task[prefill_word::combine::first_count] = first_count;
+    task[prefill_word::combine::head_first] = head_first;
+    task[prefill_word::combine::heads] = heads;
+    task[prefill_word::combine::output] = output;
+    task[prefill_word::combine::end] = end;
+    return prefill_partner_send(prefill_word::combine::end, end, 0u, 0u, helper);
+}
+
+// On a helper: the task's tokens' saves of every quarter read from the shard's, combined (attention_combine, as the
+// shard would) and their outputs (the shard's heads) written into the shard's.
+[[gnu::cold]] static void prefill_partner_combine(const volatile uint32_t *task, uint32_t worker) {
+    namespace c = prefill_word::combine;
+    const uint32_t tokens = task[c::tokens];
+    const uint32_t first = task[c::first];
+    const uint32_t end = task[c::end];
+    const uint32_t heads = task[c::heads];
+    const uint32_t row_bytes = heads * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t);
+    const uint32_t quarters = attention_cache((volatile uint32_t *)task[prefill_word::desc]).pieces;
+    // The quarters that hold any of the last token's positions (attention_combine's).
+    const uint32_t last_count = task[c::first_count] + end - 1u;
+    for (uint32_t quarter = 0; quarter < quarters && last_count > quarter * attention_quarter_run; ++quarter) {
+        const uint32_t save = attention_save_addr(first, quarter, tokens);
+        const uint32_t bytes = (end - first) * TT_ATTENTION_PARTIAL_BYTES;
+        for (uint32_t done = 0; done < bytes; done += TT_NOC_MAX_BULK_BYTES) {
+            noc_read_to_l1_async(worker, save + done, save + done,
+                                 bytes - done < TT_NOC_MAX_BULK_BYTES ? bytes - done : TT_NOC_MAX_BULK_BYTES);
+        }
+    }
+    noc_wait_outstanding_id0();
+    for (uint32_t token = first; token < end; ++token) {
+        attention_combine(token, tokens, task[c::first_count] + token, quarters, 0u, task[c::head_first], heads,
+                          task[c::output] + token * row_bytes);
+    }
+    noc_write_from_l1_async(worker, task[c::output] + first * row_bytes, task[c::output] + first * row_bytes,
+                            (end - first) * row_bytes);
+}
+
 // Attention for `tokens` positions from `first_count` - 1 whose keys and values are in the cache and queries staged
-// (the sinks read by attention_sinks_read); each token's output heads (this shard's slice) to output_base, a slice
+// (`sinks`: their read, waited for here); each token's output heads (this shard's slice) to output_base, a slice
 // apart. With a spread cache this shard attends its piece's quarter of the positions for all eight of the group's
 // heads, the group exchanges the quarters' results, and each shard combines them for its own heads. With `helped`
 // (decode) the quarter's second half goes to this shard's helper, whose result the shard sends beside its own;
 // otherwise (prefill) its helpers attend the batch's later tokens (an even split over the group, the shard first),
-// whose results the shard sends with its own.
-static void attention_tokens(volatile uint32_t *desc, uint32_t tokens, uint32_t first_count, uint32_t output_base,
-                             const AttentionShard &a, bool helped = false) {
+// whose results the shard sends with its own. On one chip (one piece) the helpers write their tokens' outputs.
+static void attention_tokens(volatile uint32_t *desc, SinksRead &sinks, uint32_t tokens, uint32_t first_count,
+                             uint32_t output_base, const AttentionShard &a, bool helped = false) {
     const KvCache cache = attention_cache(desc);
+    const uint32_t tiles = helped ? 1u : 1u + prefill_helpers();
+    const auto split = [&](uint32_t tile) { return (tile * tokens + tiles - 1u) / tiles; };
+    const uint32_t kept = split(1u);
+    uint32_t upper[TT_MAX_HELPERS];
 
-    noc_wait_outstanding_id(1u);
+    noc_wait_outstanding_id(sinks);
     FENCE(); // BRISC reads the sinks in attention_pass.
     profile_stage(TT_PROFILE_KVCACHE);
     if (MESH_SHARD_COUNT <= TT_GPT_OSS_KV_HEADS || cache.pieces == 1u) {
-        attention_pass(cache, a.query_head_first, a.query_heads, tokens, first_count, output_base);
+        // Across chips one piece is a decode token's sliding layer, which keeps its tokens.
+        const uint32_t helpers = MESH_SHARD_COUNT <= TT_GPT_OSS_KV_HEADS ? tiles - 1u : 0u;
+        for (uint32_t helper = 0; helper < helpers; ++helper) {
+            const uint32_t first = split(1u + helper);
+            const uint32_t end = split(2u + helper);
+            upper[helper] = first < end ? prefill_partner_attention_post(desc, tokens, first, end, first_count,
+                                                                         a.query_head_first, helper)
+                                        : 0u;
+        }
+        attention_pass(cache, a.query_head_first, a.query_heads, helpers ? kept : tokens, first_count, output_base);
+        for (uint32_t helper = 0; helper < helpers; ++helper) {
+            prefill_partner_wait(upper[helper], helper);
+        }
         return;
     }
     const uint32_t head_first = a.query_head_first % TT_GPT_OSS_QUERY_GROUP;
@@ -3066,10 +3415,6 @@ static void attention_tokens(volatile uint32_t *desc, uint32_t tokens, uint32_t 
     const bool helper =
         helped && first_count > (attention_helper_runs() * cache.pieces + a.piece) * attention_quarter_run;
     const uint32_t sequence = helper ? attention_helper_start(desc, first_count, sink_first) : 0u;
-    const uint32_t tiles = helped ? 1u : 1u + prefill_helpers();
-    const auto split = [&](uint32_t tile) { return (tile * tokens + tiles - 1u) / tiles; };
-    const uint32_t kept = split(1u);
-    uint32_t upper[TT_MAX_HELPERS];
     for (uint32_t helper = 0; helper + 1u < tiles; ++helper) {
         const uint32_t first = split(1u + helper);
         const uint32_t end = split(2u + helper);
@@ -3080,9 +3425,7 @@ static void attention_tokens(volatile uint32_t *desc, uint32_t tokens, uint32_t 
     attention_pass(cache, sink_first, TT_GPT_OSS_QUERY_GROUP, kept, first_count, 0u, a.piece, 0u, false, halves,
                    tokens);
     if (helper) {
-        while (PHYS_RD32(TT_L1_HELPER_DONE_ADDR) != sequence) {
-            FENCE();
-        }
+        l1_wait_equal(TT_L1_HELPER_DONE_ADDR, sequence);
     }
     for (uint32_t helper = 0; helper + 1u < tiles; ++helper) {
         prefill_partner_wait(upper[helper], helper);
@@ -3093,14 +3436,25 @@ static void attention_tokens(volatile uint32_t *desc, uint32_t tokens, uint32_t 
     // combine.
     allgather_group_range(TT_ATTENTION_OUTPUT_SAVE_L1_ADDR, (a.piece << halves) * tokens * TT_ATTENTION_PARTIAL_BYTES,
                           (helper ? 2u : 1u) * tokens * TT_ATTENTION_PARTIAL_BYTES, a.group_first, a.kv_group);
-    for (uint32_t token = 0; token < tokens; ++token) {
+    // Each helper combines the tokens it attended, this shard the rest.
+    for (uint32_t helper = 0; helper + 1u < tiles; ++helper) {
+        const uint32_t first = split(1u + helper);
+        const uint32_t end = split(2u + helper);
+        upper[helper] = first < end ? prefill_partner_combine_post(desc, tokens, first, end, first_count, head_first,
+                                                                   a.query_heads, output_base, helper)
+                                    : 0u;
+    }
+    for (uint32_t token = 0; token < kept; ++token) {
         const uint32_t output = output_base + token * a.query_heads * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t);
         attention_combine(token, tokens, first_count + token, cache.pieces, halves, head_first, a.query_heads, output);
     }
+    for (uint32_t helper = 0; helper + 1u < tiles; ++helper) {
+        prefill_partner_wait(upper[helper], helper);
+    }
 }
 
-// A helper tile's loop (32 shards): each task from its shard (attention_helper_start) attends the second half of the
-// shard's quarter, stores the result in the shard's save for part 2 quarter + 1, then reports the task's sequence
+// A helper tile's loop: each decode task from its shard (attention_helper_start, 32 shards) attends the second half of
+// the shard's quarter, stores the result in the shard's save for part 2 quarter + 1, then reports the task's sequence
 // number in the shard's TT_L1_HELPER_DONE_ADDR. A helper never joins the shards' barriers or exchanges.
 static void prefill_partner_task(const volatile uint32_t *task);
 
@@ -3114,11 +3468,11 @@ static void prefill_partner_task(const volatile uint32_t *task);
     uint32_t prefill_done = 0u; // likewise
 
     for (;;) {
-        while (task[3] == done && prefill_task[0] == prefill_done) {
+        while (task[3] == done && prefill_task[prefill_word::sequence] == prefill_done) {
             FENCE();
         }
-        if (prefill_task[0] != prefill_done) {
-            prefill_done = prefill_task[0];
+        if (prefill_task[prefill_word::sequence] != prefill_done) {
+            prefill_done = prefill_task[prefill_word::sequence];
             FENCE(); // the task's other words arrived before its sequence number
             prefill_partner_task(prefill_task);
             continue;
@@ -3126,8 +3480,8 @@ static void prefill_partner_task(const volatile uint32_t *task);
         done = task[3];
         FENCE(); // the task's other words and the query faces arrived before its sequence number
         volatile uint32_t *desc = (volatile uint32_t *)task[0];
-        attention_sinks_read(desc);
-        noc_wait_outstanding_id(1u);
+        SinksRead sinks = attention_sinks_read(desc);
+        noc_wait_outstanding_id(sinks);
         FENCE(); // BRISC reads the sinks in attention_pass.
         // The quarter's blocks from the helper's half on: the shard's half is whole runs, which are consecutive in
         // the quarter's piece.
@@ -3163,10 +3517,10 @@ static StripsAhead attention_phase(volatile uint32_t *desc, uint32_t cache_mask,
     const uint32_t output_base = TT_ATTENTION_OUT_L1_ADDR;
     const uint32_t attended_slice = a.query_heads * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t);
 
-    attention_sinks_read(desc);
+    SinksRead sinks = attention_sinks_read(desc);
     attention_inputs(desc, cache_mask, position, a, q_ahead);
     attention_stage_token(a, cache_mask == attention_full_cache_mask && a.kv_group > 1u);
-    attention_tokens(desc, 1u, count, output_base + a.shard * attended_slice, a, true);
+    attention_tokens(desc, sinks, 1u, count, output_base + a.shard * attended_slice, a, true);
     const StripsAhead o_ahead = attention_output_read_ahead(desc, a.shard, a.shard_count);
     attention_gather_output(output_base, a);
     return o_ahead;
@@ -3363,75 +3717,83 @@ static void prefill_residuals(uint32_t first, uint32_t count, bool save) {
 }
 
 // Two BF16 vectors, alternating between consecutive tokens (a peer may already be gathering into the next one's).
-static uint32_t prefill_vector(uint32_t row) {
+static constexpr uint32_t prefill_vector(uint32_t row) {
     return TT_PREFILL_STAGE_L1_ADDR + (row & 1u) * TT_PREFILL_VECTOR_BYTES;
 }
 
+// The batch's token groups of matvec inputs, after the two vectors.
+static constexpr uint32_t prefill_groups_addr = TT_PREFILL_STAGE_L1_ADDR + 2u * TT_PREFILL_VECTOR_BYTES;
+
 static uint32_t prefill_group_input() {
-    return TT_PREFILL_STAGE_L1_ADDR + 2u * TT_PREFILL_VECTOR_BYTES;
+    return prefill_groups_addr;
 }
 
-static uint32_t prefill_row_output(uint32_t row) {
+static constexpr uint32_t prefill_row_output(uint32_t row) {
     return prefill_layout.row_output + row * prefill_layout.row_output_bytes;
 }
 
 // A batch's norm output (BF16), or an expert pass's input, in slot `slot`.
 static constexpr uint32_t prefill_input_bytes = TT_GPT_OSS_DIM * sizeof(uint16_t);
 
-static uint32_t prefill_moe_input(uint32_t slot) {
+static constexpr uint32_t prefill_moe_input(uint32_t slot) {
     return TT_PREFILL_MOE_INPUT_L1_ADDR + slot * prefill_input_bytes;
 }
 
-// Prefill's norms, eight rows a group (one a local peer: its owner), the groups alternating between two sets of
-// buffers: the owner's row input (the whole row, FP32), the norm weights (the weights' unpack counts from the input, at
-// most 256 rows of 64 values on), the couriers' chip stage (the group's chip slices, a slice apart) and each tile's own
-// slices of the group's rows. Their scalars alternate as the vectors do.
+// Prefill's norms, eight rows a group (one a local peer: its owner), a batch's two groups in two sets of buffers: the
+// owner's row input (the whole row, FP32) and the norm weights (the weights' unpack counts from the input, at most 256
+// rows of 64 values on). Across chips the batch's rows go in one exchange: past decode's residual (which the token
+// embeddings use), the couriers' chip stage (every row's chip slices, a slice apart), then each tile's own slices of
+// the rows. Their scalars alternate as the vectors do.
 static constexpr uint32_t prefill_norm_rows = 8u;
-static constexpr uint32_t prefill_norm_set = 0xF000u;
+static constexpr uint32_t prefill_norm_set = 0x6000u;
 static constexpr uint32_t prefill_norm_weight_offset = 0x3000u;
-static constexpr uint32_t prefill_norm_stage_offset = 0x6000u;
-static constexpr uint32_t prefill_norm_own_offset = 0xC000u;
+static constexpr uint32_t prefill_norm_stage_offset = 0x12000u;
+static constexpr uint32_t prefill_norm_own_offset = 0x1D400u;
 // A shard's residual slice, rounded up to 512 bytes.
 static constexpr uint32_t prefill_norm_own_bytes =
     (tt_residual_blocks_max(MESH_SHARD_COUNT) * TT_MVMUL_TILE_DIM * sizeof(float) + 511u) & ~511u;
 static constexpr uint32_t prefill_norm_chip_bytes =
     TT_GPT_OSS_DIM * sizeof(float) / (MESH_SHARD_COUNT / MESH_PEER_COUNT);
 static_assert(TT_PREFILL_NORM_INPUT_L1_ADDR >= TT_RMS_SCALAR_L1_ADDR + 2u * TT_MAX_SHARDS * sizeof(float));
-static_assert(TT_PREFILL_NORM_INPUT_L1_ADDR + 2u * prefill_norm_set <= TT_PREFILL_MOE_INPUT_L1_ADDR);
-static_assert(TT_GPT_OSS_DIM * sizeof(float) <= prefill_norm_weight_offset);
-static_assert(prefill_norm_weight_offset + TT_GPT_OSS_DIM * sizeof(float) <= prefill_norm_stage_offset);
 static_assert(MESH_SHARD_COUNT == MESH_PEER_COUNT ||
-              prefill_norm_stage_offset + prefill_norm_rows * prefill_norm_chip_bytes <= prefill_norm_own_offset);
-static_assert(prefill_norm_own_offset + prefill_norm_rows * prefill_norm_own_bytes <= prefill_norm_set);
+              TT_PREFILL_NORM_INPUT_L1_ADDR + prefill_norm_own_offset + TT_MVMUL_ROWS_MAX * prefill_norm_own_bytes <=
+                  TT_PREFILL_MOE_INPUT_L1_ADDR);
+static_assert(TT_PREFILL_NORM_INPUT_L1_ADDR + 2u * prefill_norm_set <= TT_MOE_RESIDUAL_L1_ADDR &&
+              TT_MOE_RESIDUAL_L1_ADDR + residual.bytes <= TT_PREFILL_NORM_INPUT_L1_ADDR + prefill_norm_stage_offset);
+static_assert(TT_GPT_OSS_DIM * sizeof(float) <= prefill_norm_weight_offset);
+static_assert(prefill_norm_weight_offset + TT_GPT_OSS_DIM * sizeof(float) <= prefill_norm_set);
+static_assert(MESH_SHARD_COUNT == MESH_PEER_COUNT ||
+              prefill_norm_stage_offset + TT_MVMUL_ROWS_MAX * prefill_norm_chip_bytes <= prefill_norm_own_offset);
 static_assert(prefill_norm_weight_offset / (64u * sizeof(float)) + (TT_GPT_OSS_DIM + 63u) / 64u <= 256u);
-static_assert(prefill_norm_rows <= MESH_PEER_COUNT && prefill_norm_rows * 2880u <= TT_PCIE_STAGE_BYTES);
+static_assert(TT_MVMUL_ROWS_MAX <= 2u * prefill_norm_rows && prefill_norm_rows <= MESH_PEER_COUNT &&
+              TT_MVMUL_ROWS_MAX * 2880u <= TT_PCIE_STAGE_BYTES);
 
-static uint32_t prefill_norm_set_base(uint32_t row) {
+static constexpr uint32_t prefill_norm_set_base(uint32_t row) {
     return TT_PREFILL_NORM_INPUT_L1_ADDR + row / prefill_norm_rows % 2u * prefill_norm_set;
 }
 
-static uint32_t prefill_norm_input(uint32_t row) {
+static constexpr uint32_t prefill_norm_input(uint32_t row) {
     return prefill_norm_set_base(row);
 }
 
-static uint32_t prefill_norm_weight(uint32_t row) {
+static constexpr uint32_t prefill_norm_weight(uint32_t row) {
     return prefill_norm_set_base(row) + prefill_norm_weight_offset;
 }
 
-static uint32_t prefill_norm_own(uint32_t row) {
-    return prefill_norm_set_base(row) + prefill_norm_own_offset + row % prefill_norm_rows * prefill_norm_own_bytes;
+static constexpr uint32_t prefill_norm_own(uint32_t row) {
+    return TT_PREFILL_NORM_INPUT_L1_ADDR + prefill_norm_own_offset + row * prefill_norm_own_bytes;
 }
 
-static uint32_t prefill_norm_scalars(uint32_t row) {
+static constexpr uint32_t prefill_norm_scalars(uint32_t row) {
     return TT_RMS_SCALAR_L1_ADDR + (row & 1u) * TT_MAX_SHARDS * sizeof(float);
 }
 
-// A group of a batch's rows from `row` (a multiple of eight): each one's residual slice (from the batch's slots, or
-// with `token`, the batch's first, from the rows' saved residuals in DRAM) into this tile's own slices, then sent to
-// the row's owner (local peer row % 8) and into every courier's chip stage, and the chip stage posted to the other
-// chips (exchange_send; prefill_norms finishes it). Returns whether it posted (otherwise it copies nothing, and each
-// row is normalized by every peer, prefill_norm_group).
-static bool prefill_norm_post(uint32_t row, uint32_t rows, uint32_t token = ~0u) {
+// A batch's `rows` rows: each one's residual slice (in the batch's slots, or with `token`, the batch's first, read from
+// the rows' saved residuals in DRAM into this tile's own slices) sent to the row's owner (local peer row % 8) and into
+// every courier's chip stage, and the chip stage posted to the other chips (exchange_send; prefill_norms finishes it).
+// Returns whether it posted (otherwise it copies nothing, and each row is normalized by every peer,
+// prefill_norm_group).
+static bool prefill_norm_post(uint32_t rows, uint32_t token = ~0u) {
     const uint32_t shard = mesh_shard_index();
     const uint32_t peers = MESH_PEER_COUNT;
     const uint32_t couriers = MESH_SHARD_COUNT / peers - 1u;
@@ -3439,27 +3801,22 @@ static bool prefill_norm_post(uint32_t row, uint32_t rows, uint32_t token = ~0u)
     if (!couriers || rows < 2u) {
         return false;
     }
-    for (uint32_t i = row; i < row + rows; ++i) {
-        if (token == ~0u) {
-            noc_write_from_l1(noc_own_coord(), prefill_norm_own(i), prefill_residual_slot(i), bytes);
-        } else {
-            const DramRef slot = prefill_residual_stage(token + i);
-            noc_read_to_l1_async(slot.coord, slot.addr, prefill_norm_own(i), bytes);
-        }
+    for (uint32_t i = 0; i < rows && token != ~0u; ++i) {
+        const DramRef slot = prefill_residual_stage(token + i);
+        noc_read_to_l1_async(slot.coord, slot.addr, prefill_norm_own(i), bytes);
     }
     if (token != ~0u) {
         noc_wait_outstanding_id0();
     }
     const uint32_t owned = residual_first(shard, MESH_SHARD_COUNT) * sizeof(float);
     const uint32_t chip_offset = residual_first(shard - shard % peers, MESH_SHARD_COUNT) * sizeof(float);
+    const uint32_t stage = TT_PREFILL_NORM_INPUT_L1_ADDR + prefill_norm_stage_offset;
     for (uint32_t i = 0; i < rows; ++i) {
-        const uint32_t source = prefill_norm_own(row + i);
-        noc_write_from_l1_async<true>(mesh_peer_coord(i), prefill_norm_input(row) + owned, source, bytes);
+        const uint32_t source = token == ~0u ? prefill_residual_slot(i) : prefill_norm_own(i);
+        noc_write_from_l1_async<true>(mesh_peer_coord(i % peers), prefill_norm_input(i) + owned, source, bytes);
         for (uint32_t courier = 0; courier < couriers; ++courier) {
             noc_write_from_l1_async<true>(mesh_peer_coord(courier),
-                                          prefill_norm_set_base(row) + prefill_norm_stage_offset +
-                                              i * prefill_norm_chip_bytes + owned - chip_offset,
-                                          source, bytes);
+                                          stage + i * prefill_norm_chip_bytes + owned - chip_offset, source, bytes);
         }
     }
     noc_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
@@ -3467,14 +3824,16 @@ static bool prefill_norm_post(uint32_t row, uint32_t rows, uint32_t token = ~0u)
     allgather_barrier();
     // The chip stage's slices go out as the pieces at `chip_offset` of a row: each lands at its owner's row input
     // there.
-    exchange_send(prefill_norm_set_base(row) + prefill_norm_stage_offset - chip_offset, chip_offset,
-                  prefill_norm_chip_bytes, prefill_norm_chip_bytes, rows);
+    exchange_send(stage - chip_offset, chip_offset, prefill_norm_chip_bytes, prefill_norm_chip_bytes, rows,
+                  TT_PCIE_STAGE_ADDR, 1u);
     return true;
 }
 
 // The norms of slots first...end - 1 (BF16, into prefill_moe_input). Posted, each row is normalized by its owner
-// alone, which then sends the output to the other local peers; otherwise every peer takes part in every row's.
-static void prefill_norm_group(DramRef weight, uint32_t first, uint32_t end, bool posted) {
+// alone, which then sends the output to the other local peers, and with `barrier` (the batch's last group) waits for
+// theirs (without, its sends are acked before the last group's barrier); otherwise every peer takes part in every
+// row's.
+static void prefill_norm_group(DramRef weight, uint32_t first, uint32_t end, bool posted, bool barrier) {
     if (!posted) {
         const uint32_t owned = residual_first(mesh_shard_index(), MESH_SHARD_COUNT) * sizeof(float);
         for (uint32_t row = first; row < end; ++row) {
@@ -3491,32 +3850,33 @@ static void prefill_norm_group(DramRef weight, uint32_t first, uint32_t end, boo
         rms_norm_to_bf16_vector((volatile float *)prefill_norm_input(row), weight, prefill_moe_input(row),
                                 prefill_norm_scalars(row), nullptr, true, prefill_norm_weight(row));
     }
-    allgather_group_range(prefill_moe_input(row), 0u, owner ? prefill_input_bytes : 0u, 0u, MESH_PEER_COUNT);
+    if (barrier) {
+        allgather_group_range(prefill_moe_input(row), 0u, owner ? prefill_input_bytes : 0u, 0u, MESH_PEER_COUNT);
+    } else if (owner) {
+        allgather_group_send(prefill_moe_input(row), 0u, prefill_input_bytes, 0u, MESH_PEER_COUNT);
+        peer_writes_wait();
+    }
 }
 
-// The first group of a later batch's norms (tokens first...first + count - 1), posted from their saved residuals while
-// the current batch still computes: across chips, its gather and exchange are then in flight under that work, and the
-// batch's prefill_norms finishes them. Only between exchanges, and while nothing else uses the first norm set.
-// Returns whether it posted (prefill_norms' `posted`).
+// The next batch's norms (the first of tokens first...first + count - 1), posted from their saved residuals while the
+// current batch still computes: across chips, its gather and exchange are then in flight under that work, and the
+// batch's prefill_norms finishes them. Only between exchanges, and while nothing else uses the norm buffers. Returns
+// whether it posted (prefill_norms' `posted`).
 static bool prefill_norms_ahead(uint32_t first, uint32_t count) {
     return MESH_SHARD_COUNT > MESH_PEER_COUNT &&
-           prefill_norm_post(0u, count < prefill_norm_rows ? count : prefill_norm_rows, first);
+           prefill_norm_post(count < prefill_layout.rows ? count : prefill_layout.rows, first);
 }
 
-// The norms of a batch's `count` rows (their residual slices in the batch's slots; BF16 into prefill_moe_input), eight
-// rows a group: each group's gather and exchange posted before the group before it is normalized, and finished after.
-// `posted`: prefill_norms_ahead posted the first group.
+// The norms of a batch's `count` rows (their residual slices in the batch's slots; BF16 into prefill_moe_input): the
+// rows' gather and exchange (one for the batch), then eight rows a group. `posted`: prefill_norms_ahead posted them.
 static void prefill_norms(DramRef weight, uint32_t count, bool posted = false) {
-    bool gathered = posted || prefill_norm_post(0u, count < prefill_norm_rows ? count : prefill_norm_rows);
+    const bool gathered = posted || prefill_norm_post(count);
+    if (gathered) {
+        exchange_finish(prefill_norm_input(0u), prefill_norm_set, count, true, TT_PCIE_STAGE_ADDR, nullptr, 1u);
+    }
     for (uint32_t group = 0; group < count; group += prefill_norm_rows) {
         const uint32_t end = group + prefill_norm_rows < count ? group + prefill_norm_rows : count;
-        if (gathered) {
-            exchange_finish(prefill_norm_input(group), 0u, end - group, true);
-        }
-        const bool next =
-            end < count && prefill_norm_post(end, count - end < prefill_norm_rows ? count - end : prefill_norm_rows);
-        prefill_norm_group(weight, group, end, gathered);
-        gathered = next;
+        prefill_norm_group(weight, group, end, gathered, end == count);
     }
 }
 
@@ -3568,25 +3928,25 @@ static void prefill_kv_matvecs(uint32_t count, DramRef k_weight, DramRef k_bias,
 [[gnu::cold]] static uint32_t prefill_partner_kv_post(uint32_t count, DramRef k_weight, DramRef k_bias,
                                                       DramRef v_weight, DramRef v_bias, uint32_t key, uint32_t value) {
     volatile uint32_t *task = prefill_partner_words();
-    task[1] = 3u;
-    task[3] = count;
-    task[4] = k_weight.coord;
-    task[5] = k_weight.addr;
-    task[6] = k_bias.coord;
-    task[7] = k_bias.addr;
-    task[8] = v_weight.coord;
-    task[9] = v_weight.addr;
-    task[10] = v_bias.coord;
-    task[11] = v_bias.addr;
-    task[12] = key;
-    task[13] = value;
-    return prefill_partner_send(13u, value);
+    task[prefill_word::kind] = 3u;
+    task[prefill_word::kv::count] = count;
+    task[prefill_word::kv::k_weight] = k_weight.coord;
+    task[prefill_word::kv::k_weight + 1u] = k_weight.addr;
+    task[prefill_word::kv::k_bias] = k_bias.coord;
+    task[prefill_word::kv::k_bias + 1u] = k_bias.addr;
+    task[prefill_word::kv::v_weight] = v_weight.coord;
+    task[prefill_word::kv::v_weight + 1u] = v_weight.addr;
+    task[prefill_word::kv::v_bias] = v_bias.coord;
+    task[prefill_word::kv::v_bias + 1u] = v_bias.addr;
+    task[prefill_word::kv::key] = key;
+    task[prefill_word::kv::value] = value;
+    return prefill_partner_send(prefill_word::kv::value, value);
 }
 
 // On a helper: a batch's K and V (prefill_partner_kv_post) from the shard's token groups, read into its own, and each
 // row's outputs written back into the shard's rows.
 [[gnu::cold]] static void prefill_partner_kv(const volatile uint32_t *task, uint32_t worker) {
-    const uint32_t count = task[3];
+    const uint32_t count = task[prefill_word::kv::count];
     const uint32_t bytes = (count + 7u) / 8u * TT_PREFILL_DIM_GROUP_BYTES;
     for (uint32_t done = 0; done < bytes; done += TT_NOC_MAX_BULK_BYTES) {
         noc_read_to_l1_async(worker, prefill_group_input() + done, prefill_group_input() + done,
@@ -3595,11 +3955,13 @@ static void prefill_kv_matvecs(uint32_t count, DramRef k_weight, DramRef k_bias,
     uint32_t key[TT_MVMUL_ROWS_MAX];
     uint32_t value[TT_MVMUL_ROWS_MAX];
     for (uint32_t row = 0; row < TT_MVMUL_ROWS_MAX; ++row) {
-        key[row] = task[12] + row * TT_GPT_OSS_HEAD_SIZE * sizeof(float);
-        value[row] = task[13] + row * 2u * TT_ATTENTION_CACHE_ROW_BYTES;
+        key[row] = task[prefill_word::kv::key] + row * TT_GPT_OSS_HEAD_SIZE * sizeof(float);
+        value[row] = task[prefill_word::kv::value] + row * 2u * TT_ATTENTION_CACHE_ROW_BYTES;
     }
     noc_wait_outstanding_id0();
-    prefill_kv_matvecs(count, {task[4], task[5]}, {task[6], task[7]}, {task[8], task[9]}, {task[10], task[11]}, key,
+    namespace kv = prefill_word::kv;
+    prefill_kv_matvecs(count, {task[kv::k_weight], task[kv::k_weight + 1u]}, {task[kv::k_bias], task[kv::k_bias + 1u]},
+                       {task[kv::v_weight], task[kv::v_weight + 1u]}, {task[kv::v_bias], task[kv::v_bias + 1u]}, key,
                        value);
     const uint32_t kv_blocks = TT_KV_ROW_BLOCKS / MESH_SHARD_COUNT;
     for (uint32_t row = 0; row < count; ++row) {
@@ -3610,16 +3972,16 @@ static void prefill_kv_matvecs(uint32_t count, DramRef k_weight, DramRef k_bias,
 
 // A prefill row's gathered queries (the KV head group's eight heads, roped), and its key (FP32, the group's pieces)
 // before RoPE.
-static uint32_t prefill_query(uint32_t row) {
+static constexpr uint32_t prefill_query(uint32_t row) {
     return TT_PREFILL_QUERY_L1_ADDR + row * TT_ATTENTION_QUERY_FACE_BYTES;
 }
 
-static uint32_t prefill_key_f32(uint32_t row) {
+static constexpr uint32_t prefill_key_f32(uint32_t row) {
     return TT_PREFILL_KEY_F32_L1_ADDR + row * TT_GPT_OSS_HEAD_SIZE * sizeof(float);
 }
 
 // A prefill row's roped key, then its value (the group's pieces gathered), as the cache rows hold them.
-static uint32_t prefill_kv(uint32_t row) {
+static constexpr uint32_t prefill_kv(uint32_t row) {
     return TT_PREFILL_KV_L1_ADDR + row * 2u * TT_ATTENTION_CACHE_ROW_BYTES;
 }
 
@@ -3646,8 +4008,7 @@ static void prefill_attention_inputs(volatile uint32_t *desc, uint32_t cache_mas
             allgather_group_send(prefill_kv(row) + TT_ATTENTION_CACHE_ROW_BYTES, a.piece * value_slice, value_slice,
                                  a.group_first, a.kv_group);
         }
-        noc_wait_cmd_accepted(NOC_WRITE_CMD_BUF);
-        noc_wait_outstanding_id0();
+        peer_writes_wait();
         allgather_group_range(0u, 0u, 0u, a.group_first, a.kv_group);
     }
     sfpu_rope(prefill_key_f32(0u), prefill_kv(0u), 1u, false, count, TT_PREFILL_ROPE_L1_ADDR,
@@ -3677,8 +4038,8 @@ static void prefill_attention_inputs(volatile uint32_t *desc, uint32_t cache_mas
 // Prefill attention in a sliding-window layer for `count` rows at positions `first`... (their inputs as for
 // prefill_attention_inputs); each row's output slice (this shard's heads) to its slot at
 // TT_PREFILL_ATTENTION_OUT_L1_ADDR.
-[[gnu::noinline]] static void prefill_sliding_attention(volatile uint32_t *desc, uint32_t layer_index, uint32_t first,
-                                                        uint32_t count, uint32_t query) {
+[[gnu::noinline]] static void prefill_sliding_attention(volatile uint32_t *desc, SinksRead &sinks, uint32_t layer_index,
+                                                        uint32_t first, uint32_t count, uint32_t query) {
     const AttentionShard a = attention_shard();
     const uint32_t me = noc_own_coord();
     const uint32_t attended_slice = a.query_heads * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t);
@@ -3690,10 +4051,11 @@ static void prefill_attention_inputs(volatile uint32_t *desc, uint32_t cache_mas
     const uint32_t ring_blocks = TT_GPT_OSS_SLIDING_WINDOW / TT_ATTENTION_BLOCK_TOKENS;
     const DramRef ring = {me, TT_ATTENTION_KEY_CHUNK_L1_ADDR};
     const uint32_t ring_values = TT_ATTENTION_VALUE_CHUNK_L1_ADDR - TT_ATTENTION_KEY_CHUNK_L1_ADDR;
-    attention_load_blocks(cache, 0u, 0u, 0u, ring_blocks, TT_ATTENTION_KEY_CHUNK_L1_ADDR, 0u);
-    attention_load_blocks(cache, cache.value_offset, 0u, 0u, ring_blocks, TT_ATTENTION_VALUE_CHUNK_L1_ADDR, 1u);
+    attention_load_blocks(cache, 0u, 0u, 0u, ring_blocks, TT_ATTENTION_KEY_CHUNK_L1_ADDR, noc_id::blocking);
+    attention_load_blocks(cache, cache.value_offset, 0u, 0u, ring_blocks, TT_ATTENTION_VALUE_CHUNK_L1_ADDR,
+                          noc_id::second);
     noc_wait_outstanding_id0();
-    noc_wait_outstanding_id(1u); // and the sinks
+    noc_wait_outstanding_id(sinks); // and the ring's values, read under the same ID
     prefill_attention_inputs(desc, cache_mask, first, count, query, a, true);
     FENCE(); // BRISC reads the sinks in attention_pass.
     uint32_t ring_rows = 0u;
@@ -3725,46 +4087,10 @@ static void prefill_attention_inputs(volatile uint32_t *desc, uint32_t cache_mas
     profile_stage(TT_PROFILE_ATTENTION);
 }
 
-// Across chips, a batch's attention outputs (each shard its heads' slice of each row) gathered whole on every shard:
-// into the batch's rows at the attention saves, which the combines are done with (the barrier first: every local peer
-// has combined), with one local gather and one exchange across chips; then each row into its slot of the output
-// projection's token groups.
-static_assert(TT_ATTENTION_OUTPUT_SAVE_L1_ADDR + TT_MVMUL_ROWS_MAX * TT_PREFILL_VECTOR_BYTES <=
-              TT_ATTENTION_QUERY_F32_L1_ADDR);
-static_assert(TT_MVMUL_ROWS_MAX * TT_GPT_OSS_QUERY_WIDTH * sizeof(uint16_t) / (TT_MAX_GLOBAL_SHARDS / TT_MAX_SHARDS) <=
-              TT_PCIE_STAGE_BYTES);
-[[gnu::noinline]] static void prefill_attention_outputs(uint32_t count, const AttentionShard &a) {
-    const uint32_t rows = TT_ATTENTION_OUTPUT_SAVE_L1_ADDR;
-    const uint32_t slice = a.query_heads * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t);
-    const uint32_t peers = MESH_PEER_COUNT;
-    uint32_t offsets[TT_MVMUL_ROWS_MAX];
-    uint32_t sizes[TT_MVMUL_ROWS_MAX];
-    allgather_barrier();
-    for (uint32_t row = 0; row < count; ++row) {
-        noc_write_from_l1_async(noc_own_coord(), rows + row * TT_PREFILL_VECTOR_BYTES + a.shard * slice,
-                                TT_PREFILL_ATTENTION_OUT_L1_ADDR + row * slice, slice);
-        offsets[row] = a.shard * slice;
-        sizes[row] = slice;
-    }
-    noc_wait_outstanding_id0();
-    allgather_strided(rows, TT_PREFILL_VECTOR_BYTES, count, offsets, sizes);
-    exchange_across_chips(rows, (a.shard - a.shard % peers) * slice, peers * slice, TT_PREFILL_VECTOR_BYTES, count);
-    profile_stage(TT_PROFILE_ATTENTION);
-    for (uint32_t row = 0; row < count; ++row) {
-        prefill_group_store(prefill_group_input(), row, rows + row * TT_PREFILL_VECTOR_BYTES, TT_GPT_OSS_QUERY_WIDTH);
-    }
-}
-
-// One layer's attention half for a batch of prompt tokens: their norms, then Q, K and V for all of them (each weight
-// strip read once), their attention (a token a pass in a sliding-window layer, one pass in a full one), then the
-// output projection for all of them. Each row's values are exactly what layer() computes for its token. The next
-// batch's (`next` rows) first norm group is posted under the output projection; returns whether it was, and `posted`
-// says whether this batch's was.
-[[gnu::noinline]] static bool prefill_attention(volatile uint32_t *desc, uint32_t layer_index, uint32_t first_position,
-                                                uint32_t first_token, uint32_t count, uint32_t next, bool posted) {
+// Q, K and V for a batch's `count` rows from its token groups: Q into the rows' outputs, K and V into their rows.
+[[gnu::noinline]] static void prefill_qkv(volatile uint32_t *desc, uint32_t count) {
     const uint32_t shard = mesh_shard_index();
     const uint32_t shard_count = MESH_SHARD_COUNT;
-    const uint32_t me = noc_own_coord();
     const uint32_t q_blocks = TT_QUERY_ROW_BLOCKS / shard_count;
     const uint32_t kv_blocks = TT_KV_ROW_BLOCKS / shard_count;
     const uint32_t f32_block_bytes = TT_MVMUL_TILE_DIM * sizeof(float);
@@ -3773,16 +4099,6 @@ static_assert(TT_MVMUL_ROWS_MAX * TT_GPT_OSS_QUERY_WIDTH * sizeof(uint16_t) / (T
     uint32_t query[TT_MVMUL_ROWS_MAX];
     uint32_t key[TT_MVMUL_ROWS_MAX];
     uint32_t value[TT_MVMUL_ROWS_MAX];
-
-    // The rows' RoPE tables and residual slots, under ID 0, once the last batch's slots are saved.
-    static_assert(TT_MVMUL_ROWS_MAX * TT_PREFILL_ROPE_BYTES <= TT_NOC_MAX_BULK_BYTES);
-    noc_wait_outstanding_id0();
-    noc_read_to_l1_async(PHYS_RD32(TT_L1_ROPE_COORD_ADDR),
-                         PHYS_RD32(TT_L1_ROPE_SRC_ADDR) + (first_position + first_token) * TT_PREFILL_ROPE_BYTES,
-                         TT_PREFILL_ROPE_L1_ADDR, count * TT_PREFILL_ROPE_BYTES);
-    prefill_residuals(first_token, count, false);
-    prefill_norms(desc_dram_ref(desc, TT_LAYER_REF_ATTENTION_NORM), count, posted);
-    prefill_inputs_to_groups(count);
     for (uint32_t row = 0; row < count; ++row) {
         query[row] = prefill_row_output(row);
         // The key and value pieces straight into the group's rows (each as far into a 64-byte line as the shard's
@@ -3790,8 +4106,6 @@ static_assert(TT_MVMUL_ROWS_MAX * TT_GPT_OSS_QUERY_WIDTH * sizeof(uint16_t) / (T
         key[row] = prefill_key_f32(row) + a.piece * kv_blocks * f32_block_bytes;
         value[row] = prefill_kv(row) + TT_ATTENTION_CACHE_ROW_BYTES + a.piece * kv_blocks * bf16_block_bytes;
     }
-    profile_stage(TT_PROFILE_NORM);
-
     DramRef q_bias = desc_dram_ref(desc, TT_LAYER_REF_QUERY_BIAS);
     DramRef k_bias = desc_dram_ref(desc, TT_LAYER_REF_KEY_BIAS);
     DramRef v_bias = desc_dram_ref(desc, TT_LAYER_REF_VALUE_BIAS);
@@ -3810,24 +4124,122 @@ static_assert(TT_MVMUL_ROWS_MAX * TT_GPT_OSS_QUERY_WIDTH * sizeof(uint16_t) / (T
     } else {
         prefill_kv_matvecs(count, k_weight, k_bias, v_weight, v_bias, key, value);
     }
-    profile_stage(TT_PROFILE_QKV);
+}
+
+// Across chips, a batch's gathered attention outputs: a row a vector apart, over the MoE half's inputs (idle from the
+// next batch's norm groups to the norm groups after; the output projection writes its outputs here too).
+static constexpr uint32_t prefill_output_rows = TT_PREFILL_MOE_INPUT_L1_ADDR;
+static_assert(TT_MVMUL_ROWS_MAX * TT_GPT_OSS_QUERY_WIDTH * sizeof(uint16_t) / (TT_MAX_GLOBAL_SHARDS / TT_MAX_SHARDS) <=
+              TT_PCIE_STAGE_BYTES);
+
+// Across chips, a batch's attention outputs (each shard its heads' slice of each row) gathered whole on every shard
+// into prefill_output_rows (the barrier first: every local peer has combined), with one local gather and one exchange
+// across chips, posted on NoC 1; then each row into its slot of the output projection's token groups. With `desc`, the
+// next batch's `next` rows' Q, K and V (prefill_qkv; their norms are done) are computed while the exchange is in
+// flight.
+[[gnu::noinline]] static void prefill_attention_outputs(uint32_t count, const AttentionShard &a,
+                                                        volatile uint32_t *desc, uint32_t next) {
+    const uint32_t rows = prefill_output_rows;
+    const uint32_t slice = a.query_heads * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t);
+    const uint32_t peers = MESH_PEER_COUNT;
+    uint32_t offsets[TT_MVMUL_ROWS_MAX];
+    uint32_t sizes[TT_MVMUL_ROWS_MAX];
+    allgather_barrier();
+    for (uint32_t row = 0; row < count; ++row) {
+        noc_write_from_l1_async(noc_own_coord(), rows + row * TT_PREFILL_VECTOR_BYTES + a.shard * slice,
+                                TT_PREFILL_ATTENTION_OUT_L1_ADDR + row * slice, slice);
+        offsets[row] = a.shard * slice;
+        sizes[row] = slice;
+    }
+    noc_wait_outstanding_id0();
+    allgather_strided(rows, TT_PREFILL_VECTOR_BYTES, count, offsets, sizes);
+    exchange_send(rows, (a.shard - a.shard % peers) * slice, peers * slice, TT_PREFILL_VECTOR_BYTES, count,
+                  TT_PCIE_STAGE_ADDR, 1u);
+    if (desc) {
+        profile_stage(TT_PROFILE_ATTENTION);
+        prefill_qkv(desc, next);
+        profile_stage(TT_PROFILE_QKV);
+    }
+    exchange_finish(rows, TT_PREFILL_VECTOR_BYTES, count, false, TT_PCIE_STAGE_ADDR, nullptr, 1u);
+    profile_stage(TT_PROFILE_ATTENTION);
+    // Eight rows a group: a gather, or a lone row's store.
+    for (uint32_t first = 0; first < count; first += 8u) {
+        const uint32_t group_rows = count - first < 8u ? count - first : 8u;
+        uint32_t src[8];
+        for (uint32_t i = 0; i < group_rows; ++i) {
+            src[i] = rows + (first + i) * TT_PREFILL_VECTOR_BYTES;
+        }
+        if (group_rows > 1u) {
+            group_store_gather(src, group_rows, prefill_group_input() + first / 8u * TT_PREFILL_GROUP_BYTES,
+                               TT_GPT_OSS_QUERY_WIDTH);
+        } else {
+            prefill_group_store(prefill_group_input(), first, src[0], TT_GPT_OSS_QUERY_WIDTH);
+        }
+    }
+}
+
+// prefill_attention's state between a layer's batches.
+static constexpr uint32_t prefill_posted = 1u; // the next norms to finish were posted (prefill_norms_ahead)
+static constexpr uint32_t prefill_ready = 2u;  // this batch's norms and Q, K and V were done in the batch before
+
+// One layer's attention half for a batch of prompt tokens: their norms, then Q, K and V for all of them (each weight
+// strip read once), their attention (a token a pass in a sliding-window layer, one pass in a full one), then the
+// output projection for all of them. Each row's values are exactly what layer() computes for its token. Across chips
+// the batch after (`next` rows) has its norms posted ahead, under this batch's Q, K and V or output projection; once
+// they are, its norms are finished before this batch's attention and its Q, K and V computed under this batch's output
+// exchange (`state`, returned for the batch after: prefill_posted, prefill_ready).
+[[gnu::noinline]] static uint32_t prefill_attention(volatile uint32_t *desc, uint32_t layer_index,
+                                                    uint32_t first_position, uint32_t first_token, uint32_t count,
+                                                    uint32_t next, uint32_t state) {
+    const uint32_t shard = mesh_shard_index();
+    const uint32_t shard_count = MESH_SHARD_COUNT;
+    const uint32_t me = noc_own_coord();
+    const uint32_t f32_block_bytes = TT_MVMUL_TILE_DIM * sizeof(float);
+    const AttentionShard a = attention_shard();
+    const DramRef norm = desc_dram_ref(desc, TT_LAYER_REF_ATTENTION_NORM);
+    uint32_t output[TT_MVMUL_ROWS_MAX];
+
+    // The rows' RoPE tables and residual slots, under ID 0, once the last batch's slots are saved.
+    static_assert(TT_MVMUL_ROWS_MAX * TT_PREFILL_ROPE_BYTES <= TT_NOC_MAX_BULK_BYTES);
+    noc_wait_outstanding_id0();
+    noc_read_to_l1_async(PHYS_RD32(TT_L1_ROPE_COORD_ADDR),
+                         PHYS_RD32(TT_L1_ROPE_SRC_ADDR) + (first_position + first_token) * TT_PREFILL_ROPE_BYTES,
+                         TT_PREFILL_ROPE_L1_ADDR, count * TT_PREFILL_ROPE_BYTES);
+    prefill_residuals(first_token, count, false);
+    if (!(state & prefill_ready)) {
+        prefill_norms(norm, count, state & prefill_posted);
+        prefill_inputs_to_groups(count);
+        state = next && prefill_norms_ahead(first_token + count, next) ? prefill_posted : 0u;
+        profile_stage(TT_PROFILE_NORM);
+        prefill_qkv(desc, count);
+        profile_stage(TT_PROFILE_QKV);
+    }
+    // The batch after's norms, if posted, into its token groups (this batch's Q, K and V are done with them).
+    const uint32_t ahead = next < prefill_layout.rows ? next : prefill_layout.rows;
+    const bool pipelined = state & prefill_posted;
+    if (pipelined) {
+        prefill_norms(norm, ahead, true);
+        prefill_inputs_to_groups(ahead);
+        profile_stage(TT_PROFILE_NORM);
+    }
 
     // Each row's attention output slice (this shard's heads) goes to its slot of the pass output, then the rows'
     // outputs are gathered: across chips all at once (prefill_attention_outputs), on one chip two at a time.
     const uint32_t attended_slice = a.query_heads * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t);
-    attention_sinks_read(desc);
+    SinksRead sinks = attention_sinks_read(desc);
     if (attention_is_sliding(layer_index)) {
-        prefill_sliding_attention(desc, layer_index, first_position + first_token, count, query[0]);
+        prefill_sliding_attention(desc, sinks, layer_index, first_position + first_token, count,
+                                  prefill_row_output(0u));
     } else {
         // Full attention: every token's key and value go into the cache first, then one pass attends for all of them,
         // each token to its own position.
-        prefill_attention_inputs(desc, attention_full_cache_mask, first_position + first_token, count, query[0], a,
-                                 false);
-        attention_tokens(desc, count, first_position + first_token + 1u, TT_PREFILL_ATTENTION_OUT_L1_ADDR, a);
+        prefill_attention_inputs(desc, attention_full_cache_mask, first_position + first_token, count,
+                                 prefill_row_output(0u), a, false);
+        attention_tokens(desc, sinks, count, first_position + first_token + 1u, TT_PREFILL_ATTENTION_OUT_L1_ADDR, a);
     }
     const uint32_t peers = MESH_PEER_COUNT;
     if (shard_count > peers) {
-        prefill_attention_outputs(count, a);
+        prefill_attention_outputs(count, a, pipelined ? desc : nullptr, ahead);
     }
     for (uint32_t row = 0; row < count && shard_count == peers; ++row) {
         noc_write_from_l1(me, prefill_vector(row) + a.shard * attended_slice,
@@ -3835,23 +4247,30 @@ static_assert(TT_MVMUL_ROWS_MAX * TT_GPT_OSS_QUERY_WIDTH * sizeof(uint16_t) / (T
         attention_gather_output(prefill_vector(row), a);
         prefill_group_store(prefill_group_input(), row, prefill_vector(row), TT_GPT_OSS_QUERY_WIDTH);
     }
+    // The projections overwrite the rows' Q, K and V, which their attention consumed; across chips they go into the
+    // gathered rows instead (the rows' outputs may hold the batch after's Q).
+    for (uint32_t row = 0; row < count; ++row) {
+        output[row] =
+            shard_count > peers ? prefill_output_rows + row * TT_PREFILL_VECTOR_BYTES : prefill_row_output(row);
+    }
 
     const uint32_t first_block = tt_residual_block_bound(shard, shard_count);
     const uint32_t block_count = tt_residual_block_bound(shard + 1u, shard_count) - first_block;
     DramRef o_bias = desc_dram_ref(desc, TT_LAYER_REF_ATTENTION_OUTPUT_BIAS);
     o_bias.addr += first_block * f32_block_bytes;
-    const bool ahead = next && prefill_norms_ahead(first_token + count, next);
-    // The projections overwrite the rows' Q, K and V, which their attention consumed.
+    const uint32_t after = pipelined ? next - ahead : next;
+    state = (pipelined ? prefill_ready : 0u) |
+            (after && prefill_norms_ahead(first_token + count + next - after, after) ? prefill_posted : 0u);
     prefill_rows_matvec<DataFormat::FP32>(desc_dram_ref(desc, TT_LAYER_REF_ATTENTION_OUTPUT_WEIGHT), o_bias,
-                                          TT_GPT_OSS_QUERY_WIDTH, block_count, count, query);
+                                          TT_GPT_OSS_QUERY_WIDTH, block_count, count, output);
     profile_stage(TT_PROFILE_PROJECT);
     // Each row's residual in its slot, before the next batch's Q, K and V overwrite the projections.
     for (uint32_t row = 0; row < count; ++row) {
-        add_f32_range(prefill_residual_slot(row), query[row], residual_elements(shard, shard_count));
+        add_f32_range(prefill_residual_slot(row), output[row], residual_elements(shard, shard_count));
     }
     prefill_residuals(first_token, count, true);
     profile_stage(TT_PROFILE_RESIDUAL);
-    return ahead;
+    return state;
 }
 
 static uint32_t prefill_down_stage(uint32_t row, uint32_t rank) {
@@ -3860,15 +4279,14 @@ static uint32_t prefill_down_stage(uint32_t row, uint32_t rank) {
 
 // Slot `slot` of the L1 down area: a down projection output, BF16 from block `first` on, as far into a 64-byte line
 // as that block's bias (a NOC read keeps the address bits below 64).
-static uint32_t prefill_down_slice(uint32_t slot, uint32_t first) {
+static constexpr uint32_t prefill_down_slice(uint32_t slot, uint32_t first) {
     return prefill_layout.down + slot * prefill_layout.down_bytes + first * 32u % 64u;
 }
-// An expert pass's most rows: its token groups' (tt_prefill_pass_groups); the reduction reads back a quarter as many
-// rows' slices at a time. A tile computes up to prefill_tile_rows of a pass's rows (the token-group kernel takes up to
-// four groups).
+// An expert pass's most rows: TT_PREFILL_PASS_GROUPS_MAX token groups, a group tile's own groups at most its down input
+// set's (tt_prefill_pass_groups); the reduction reads back prefill_down_rows rows' slices at a time. A tile computes up
+// to prefill_tile_rows of a pass's rows (the token-group kernel takes up to four groups).
 static constexpr uint32_t prefill_pass_groups = tt_prefill_pass_groups(MESH_SHARD_COUNT);
-static constexpr uint32_t prefill_pass_rows =
-    8u * (MESH_SHARD_COUNT > TT_MAX_SHARDS ? TT_PREFILL_PASS_GROUPS_MAX : prefill_pass_groups);
+static constexpr uint32_t prefill_pass_rows = 8u * TT_PREFILL_PASS_GROUPS_MAX;
 static constexpr uint32_t prefill_down_rows = 2u * prefill_pass_groups;
 static constexpr uint32_t prefill_tile_rows = 32u;
 
@@ -3878,7 +4296,7 @@ static void prefill_expert_matvec(DramRef weight, DramRef bias, uint32_t group, 
                                   uint32_t first_block, uint32_t block_count, uint32_t tile_bytes, bool chained,
                                   bool last) {
     for (uint32_t row = 0; row < count; ++row) {
-        mvmul_bfp8_bias_read(bias, output[row], first_block, block_count, 0u, tile_bytes);
+        mvmul_bfp8_bias_read(bias, output[row], first_block, block_count, noc_id::blocking, tile_bytes);
     }
     const MvmulGroups tokens = {count, group, output, tile_bytes};
     mvmul_bfp8_setup();
@@ -3890,7 +4308,7 @@ static void prefill_expert_matvec(DramRef weight, DramRef bias, uint32_t group, 
 
 // Pass n's down input set (n % 2): each group tile's own groups from its base; on a shard, its chip stage
 // (TT_PREFILL_CHIP_GROUP_BYTES a group past them at 32 shards; on one chip the set itself, a whole group a group).
-static uint32_t prefill_pass_set(uint32_t n) {
+static constexpr uint32_t prefill_pass_set(uint32_t n) {
     return n & 1u ? TT_PREFILL_DOWN_INPUT2_L1_ADDR : prefill_layout.down_input;
 }
 
@@ -3901,6 +4319,215 @@ static uint32_t prefill_chip_stage(uint32_t set) {
     return MESH_SHARD_COUNT > TT_MAX_SHARDS ? set + (prefill_helpers() < 3u ? 2u : 1u) * TT_PREFILL_DIM_GROUP_BYTES
                                             : set;
 }
+
+// Prefill's buffers live together, stage by stage, as for decode (attention_norm_regions and the others): a batch's
+// TT_MVMUL_ROWS_MAX rows' buffers row by row, with this image's layout. Through the whole command: the layer
+// descriptors and the PCIe stage; through a batch's attention half, its RoPE tables and residual slots.
+constexpr void prefill_command_regions(l1::Regions &list) {
+    list.add(layer_descs);
+    list.add(pcie_stage);
+}
+
+constexpr void prefill_batch_regions(l1::Regions &list) {
+    prefill_command_regions(list);
+    list.add(TT_PREFILL_ROPE_L1_ADDR, TT_MVMUL_ROWS_MAX * TT_PREFILL_ROPE_BYTES, 64u);
+    list.add(prefill_layout.residual, prefill_layout.end - prefill_layout.residual);
+}
+
+// A batch's norms: both sets, each row's BF16 output, and across chips the chip stage and each row's own slice; without
+// `outputs`, only what posting them ahead (prefill_norm_post) writes.
+constexpr void prefill_norm_regions(l1::Regions &list, bool outputs = true) {
+    if (outputs) {
+        list.add(norm_scalars);
+        list.add(norm_partials);
+    }
+    for (uint32_t row = 0; row < TT_MVMUL_ROWS_MAX; row += prefill_norm_rows) {
+        list.add(prefill_norm_input(row), TT_GPT_OSS_DIM * sizeof(float));
+        list.add(prefill_norm_weight(row), TT_GPT_OSS_DIM * sizeof(float));
+    }
+    if (MESH_SHARD_COUNT > MESH_PEER_COUNT) {
+        list.add(TT_PREFILL_NORM_INPUT_L1_ADDR + prefill_norm_stage_offset,
+                 TT_MVMUL_ROWS_MAX * prefill_norm_chip_bytes);
+    }
+    for (uint32_t row = 0; row < TT_MVMUL_ROWS_MAX; ++row) {
+        if (MESH_SHARD_COUNT > MESH_PEER_COUNT) {
+            list.add(prefill_norm_own(row),
+                     tt_residual_blocks_max(MESH_SHARD_COUNT) * TT_MVMUL_TILE_DIM * sizeof(float));
+        }
+        if (outputs) {
+            list.add(prefill_moe_input(row), prefill_input_bytes);
+        }
+    }
+}
+
+// Across chips, a batch's gathered attention outputs (and its output projection's).
+constexpr void prefill_output_rows_regions(l1::Regions &list) {
+    if (MESH_SHARD_COUNT > MESH_PEER_COUNT) {
+        list.add(prefill_output_rows, TT_MVMUL_ROWS_MAX * TT_PREFILL_VECTOR_BYTES);
+    }
+}
+
+constexpr void prefill_groups_regions(l1::Regions &list) {
+    list.add(prefill_groups_addr, prefill_layout.row_output - prefill_groups_addr);
+}
+
+constexpr void prefill_row_output_regions(l1::Regions &list) {
+    for (uint32_t row = 0; row < TT_MVMUL_ROWS_MAX; ++row) {
+        list.add(prefill_row_output(row), prefill_layout.row_output_bytes);
+    }
+}
+
+// Each row's key (FP32, before RoPE) and its roped key and value.
+constexpr void prefill_kv_regions(l1::Regions &list) {
+    for (uint32_t row = 0; row < TT_MVMUL_ROWS_MAX; ++row) {
+        list.add(prefill_key_f32(row), TT_GPT_OSS_HEAD_SIZE * sizeof(float));
+        list.add(prefill_kv(row), 2u * TT_ATTENTION_CACHE_ROW_BYTES);
+    }
+}
+
+// The attention half's norms (across chips, the batch after's under this batch's Q, K and V).
+consteval uint32_t prefill_attention_norm_layout() {
+    l1::Regions list;
+    prefill_batch_regions(list);
+    prefill_norm_regions(list);
+    prefill_groups_regions(list);
+    prefill_row_output_regions(list);
+    prefill_kv_regions(list);
+    return l1::bad_region(list);
+}
+
+// Q into the rows' outputs, K and V into their rows (across chips, the batch after's, with the batch's output exchange
+// in flight, or with the batch after's norms posted).
+consteval uint32_t prefill_qkv_layout() {
+    l1::Regions list;
+    prefill_batch_regions(list);
+    prefill_groups_regions(list);
+    prefill_row_output_regions(list);
+    prefill_kv_regions(list);
+    prefill_output_rows_regions(list);
+    prefill_norm_regions(list, false);
+    list.add(bf16_strips(TT_GPT_OSS_DIM, 3u));
+    return l1::bad_region(list);
+}
+
+// The output projection, into the gathered rows (across chips, with the batch after's Q, K and V in their rows and
+// the norms after posted) or the rows' outputs.
+consteval uint32_t prefill_output_projection_layout() {
+    l1::Regions list;
+    prefill_batch_regions(list);
+    prefill_groups_regions(list);
+    if (MESH_SHARD_COUNT > MESH_PEER_COUNT) {
+        prefill_output_rows_regions(list);
+        prefill_row_output_regions(list);
+        prefill_kv_regions(list);
+        prefill_norm_regions(list, false);
+    } else {
+        prefill_row_output_regions(list);
+    }
+    list.add(bf16_strips(TT_GPT_OSS_QUERY_WIDTH, 3u));
+    return l1::bad_region(list);
+}
+
+// The rows' attention: their roped queries and staged faces, keys and values, decode's pass scratch, the saves and the
+// rows' output slices (tt_prefill_attention_fits' sizes), and a sliding layer's one-token output.
+consteval uint32_t prefill_attention_layout() {
+    const uint32_t quarters = MESH_SHARD_COUNT > TT_GPT_OSS_KV_HEADS ? MESH_SHARD_COUNT / TT_GPT_OSS_KV_HEADS : 1u;
+    const uint32_t owned = TT_GPT_OSS_QUERY_HEADS / MESH_SHARD_COUNT;
+    const uint32_t faces =
+        (TT_MVMUL_ROWS_MAX * owned * quarters + TT_GPT_OSS_QUERY_GROUP - 1u) / TT_GPT_OSS_QUERY_GROUP;
+    l1::Regions list;
+    prefill_batch_regions(list);
+    prefill_groups_regions(list);
+    prefill_row_output_regions(list);
+    prefill_kv_regions(list);
+    for (uint32_t row = 0; row < TT_MVMUL_ROWS_MAX; ++row) {
+        list.add(prefill_query(row), TT_ATTENTION_QUERY_FACE_BYTES);
+    }
+    list.add(TT_ATTENTION_QUERY_FACE_L1_ADDR, faces * TT_ATTENTION_QUERY_FACE_BYTES);
+    list.add(attention_sinks);
+    list.add(key_chunk);
+    list.add(value_chunk);
+    list.add(attention_dot);
+    list.add(attention_p);
+    list.add(attention_scores);
+    list.add(attention_stats);
+    list.add(TT_ATTENTION_OUTPUT_SAVE_L1_ADDR, faces * quarters * TT_ATTENTION_PARTIAL_BYTES);
+    list.add(TT_PREFILL_ATTENTION_OUT_L1_ADDR, TT_MVMUL_ROWS_MAX * owned * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t));
+    list.add(TT_ATTENTION_OUT_L1_ADDR, decode_group_query_bytes);
+    return l1::bad_region(list);
+}
+
+// The rows' outputs gathered (across chips into prefill_output_rows, on one chip through the two vectors) into the
+// projection's token groups.
+consteval uint32_t prefill_attention_outputs_layout() {
+    const uint32_t owned = TT_GPT_OSS_QUERY_HEADS / MESH_SHARD_COUNT;
+    l1::Regions list;
+    prefill_batch_regions(list);
+    prefill_groups_regions(list);
+    prefill_output_rows_regions(list);
+    list.add(TT_PREFILL_ATTENTION_OUT_L1_ADDR, TT_MVMUL_ROWS_MAX * owned * TT_GPT_OSS_HEAD_SIZE * sizeof(uint16_t));
+    list.add(prefill_vector(0u), TT_PREFILL_VECTOR_BYTES);
+    list.add(prefill_vector(1u), TT_PREFILL_VECTOR_BYTES);
+    return l1::bad_region(list);
+}
+
+// The MoE half's norms and the router (each row's logits; its top four through decode's logits buffer), with the next
+// batch's first norm group posted under it.
+consteval uint32_t prefill_router_layout() {
+    l1::Regions list;
+    prefill_command_regions(list);
+    list.add(prefill_layout.residual, prefill_layout.end - prefill_layout.residual);
+    prefill_norm_regions(list);
+    prefill_groups_regions(list);
+    list.add(prefill_layout.router, TT_MVMUL_ROWS_MAX * TT_GPT_OSS_MAX_EXPERTS * sizeof(float));
+    list.add(bf16_strips(TT_GPT_OSS_DIM, 3u));
+    list.add(TT_BF16_MVMUL_OUT_L1_ADDR, MODEL_EXPERT_COUNT * sizeof(float));
+    list.add(TT_PREFILL_ROUTES_L1_ADDR, TT_PREFILL_MAX_TOKENS * TT_PREFILL_ROUTE_BYTES);
+    return l1::bad_region(list);
+}
+
+// The expert passes: the routed order, a pass's inputs read ahead and its token groups, gate and up, the two down input
+// sets, the down area and (across chips) the pass stage.
+consteval uint32_t prefill_passes_layout() {
+    l1::Regions list;
+    prefill_command_regions(list);
+    list.add(TT_PREFILL_ROUTES_L1_ADDR, TT_PREFILL_MAX_TOKENS * TT_PREFILL_ROUTE_BYTES);
+    list.add(TT_PREFILL_ORDER_L1_ADDR, TT_PREFILL_MAX_TOKENS * 4u * sizeof(uint32_t));
+    list.add(TT_PREFILL_EXPERT_END_L1_ADDR, TT_GPT_OSS_MAX_EXPERTS * sizeof(uint32_t));
+    for (uint32_t slot = 0; slot < TT_MVMUL_ROWS_MAX; ++slot) {
+        list.add(prefill_moe_input(slot), prefill_input_bytes);
+    }
+    prefill_groups_regions(list);
+    list.add(TT_SWIGLU_GATE_L1_ADDR, 2u * TT_SWIGLU_EXPERT_BYTES);
+    list.add(TT_BFP8_STAGE_L1_ADDR, 3u * TT_BFP8_STRIP_BYTES);
+    list.add(prefill_pass_set(0u), prefill_pass_groups * TT_PREFILL_DIM_GROUP_BYTES);
+    list.add(prefill_pass_set(1u), prefill_pass_groups * TT_PREFILL_DIM_GROUP_BYTES);
+    list.add(prefill_down_slice(0u, 0u), prefill_tile_rows * prefill_layout.down_bytes);
+    if (MESH_SHARD_COUNT > MESH_PEER_COUNT) {
+        list.add(TT_PREFILL_PASS_STAGE_L1_ADDR, TT_PREFILL_PASS_GROUPS_MAX * TT_PREFILL_CHIP_GROUP_BYTES);
+    }
+    return l1::bad_region(list);
+}
+
+// The reduction: rows' four down slices read back, the residual slots, decode's four expert outputs.
+consteval uint32_t prefill_reduction_layout() {
+    l1::Regions list;
+    prefill_command_regions(list);
+    list.add(TT_PREFILL_ROUTES_L1_ADDR, TT_PREFILL_MAX_TOKENS * TT_PREFILL_ROUTE_BYTES);
+    list.add(prefill_down_slice(0u, 0u), prefill_down_rows * 4u * prefill_layout.down_bytes);
+    list.add(prefill_layout.residual, prefill_layout.end - prefill_layout.residual);
+    list.add(TT_MOE_DOWN4_L1_ADDR, 4u * TT_MOE_DOWN4_EXPERT_BYTES);
+    return l1::bad_region(list);
+}
+
+static_assert(prefill_attention_norm_layout() == 0u);
+static_assert(prefill_qkv_layout() == 0u);
+static_assert(prefill_attention_layout() == 0u);
+static_assert(prefill_attention_outputs_layout() == 0u);
+static_assert(prefill_output_projection_layout() == 0u);
+static_assert(prefill_router_layout() == 0u);
+static_assert(prefill_passes_layout() == 0u);
+static_assert(prefill_reduction_layout() == 0u);
 
 // A MoE row's four experts, then their scales.
 static uint32_t *prefill_route(uint32_t row) {
@@ -3926,10 +4553,10 @@ struct PrefillPass {
 // pass.
 static void prefill_read_input(uint32_t row, uint32_t slot) {
     const DramRef input = prefill_stage(row * prefill_input_bytes);
-    noc_read_to_l1_async_id(4u, input.coord, input.addr, prefill_moe_input(slot), prefill_input_bytes);
+    noc_read_to_l1_async_id(noc_id::pass_inputs, input.coord, input.addr, prefill_moe_input(slot), prefill_input_bytes);
 }
 
-// With helper tiles (32 shards) a pass's token groups are split over the shard's group, in order: group tile t (0 the
+// With helper tiles a pass's token groups are split over the shard's group, in order: group tile t (0 the
 // shard, 1 + h helper h) computes rows prefill_pass_split(count, t) to prefill_pass_split(count, t + 1), the first
 // tiles one group more than the rest where they don't divide evenly (so the tiles with rows are the first ones,
 // prefill_pass_tiles of them).
@@ -3979,7 +4606,7 @@ static uint32_t prefill_pass_read(const uint32_t *order, uint32_t total, uint32_
 
 // A pass's inputs (prefill_pass_read's) into its token groups, where the router's consumed groups were.
 static void prefill_pass_inputs(const PrefillPass &pass) {
-    noc_wait_outstanding_id(4u);
+    noc_wait_outstanding_id(noc_id::pass_inputs);
     prefill_inputs_to_groups(pass.keep);
 }
 
@@ -4023,7 +4650,10 @@ static void prefill_pass_hidden(volatile uint32_t *desc, const PrefillPass &pass
 
 // This chip's part of a pass's hidden vectors in every local peer's chip stage (one gather; this tile's slices of its
 // own groups copied in first, the helpers' already there), then posted to the other chips (exchange_send, to the pass
-// stage) and to each group's owner tile (its own column already there). The groups alternate between two sets by
+// stage, on NoC 1) and to each group's owner tile (its own column already there). The post goes on NoC 1 because the
+// PCIe tile takes it only as fast as its link drains: on NoC 0 these copies and the next pass's writes would wait
+// behind it. On one chip the chip stage is the set and the gather is of this tile's own groups only: each helper
+// gathers its own with the same helper of every peer (prefill_partner_task). The groups alternate between two sets by
 // pass, so the next pass's gate, up and SwiGLU run while this exchange is in flight, and this gather's barrier finds
 // every peer, and every peer's helpers, done with the set's last pass (two passes back).
 static void prefill_pass_send(const PrefillPass &pass) {
@@ -4049,9 +4679,9 @@ static void prefill_pass_send(const PrefillPass &pass) {
         }
     }
     noc_wait_outstanding_id0();
-    allgather_strided(stage, prefill_chip_stride, groups, offset, size);
+    allgather_strided(stage, prefill_chip_stride, stage != pass.group ? groups : (pass.keep + 7u) / 8u, offset, size);
     exchange_tag = 1u + pass.expert;
-    exchange_send(stage - begin, begin, bytes, prefill_chip_stride, groups, TT_PREFILL_PASS_STAGE_L1_ADDR);
+    exchange_send(stage - begin, begin, bytes, prefill_chip_stride, groups, TT_PREFILL_PASS_STAGE_L1_ADDR, 1u);
     exchange_tag = 0u;
     for (uint32_t g = 0; stage != pass.group && g < groups; ++g) {
         uint32_t base;
@@ -4088,8 +4718,9 @@ static void prefill_pass_down_rows(volatile uint32_t *desc, const PrefillPass &p
 }
 
 // Helper h's token groups of a pass (prefill_pass_split's rows for group tile 1 + h) to it (prefill_partner_task):
-// kind 0 their inputs, gate, up and SwiGLU into its own set (the pass's) and its slices into the shard's chip stage,
-// kind 1 their down projections once the set holds their whole inputs. One task at a time a helper: waits for the
+// kind 0 their inputs, gate, up and SwiGLU into its own set (the pass's) and, across chips, its slices into the shard's
+// chip stage; kind 1 their down projections once the set holds their whole inputs (on one chip, once the helper has
+// gathered them with the same helper of every local peer). One task at a time a helper: waits for the
 // helper to finish its last. Returns the task's sequence number, or 0 when the helper has no rows in the pass.
 [[gnu::cold]] static uint32_t prefill_partner_post(volatile uint32_t *desc, uint32_t kind, const PrefillPass &pass,
                                                    uint32_t helper) {
@@ -4099,18 +4730,20 @@ static void prefill_pass_down_rows(volatile uint32_t *desc, const PrefillPass &p
         return 0u;
     }
     volatile uint32_t *task = prefill_partner_words(helper);
-    task[1] = kind | uint32_t(pass.chained) << 8 | uint32_t(2u + helper == prefill_pass_tiles(pass.count)) << 9 |
-              uint32_t(pass.group != prefill_layout.down_input) << 10;
-    task[2] = uint32_t(desc);
-    task[3] = pass.expert;
-    task[4] = end - first;
-    task[5] = prefill_chip_stage(pass.group) + first / 8u * prefill_chip_stride;
-    task[6] = PHYS_RD32(TT_L1_PREFILL_STAGE_COORD_ADDR);
-    task[7] = PHYS_RD32(TT_L1_PREFILL_STAGE_SRC_ADDR);
+    task[prefill_word::kind] = kind | uint32_t(pass.chained) << 8 |
+                               uint32_t(2u + helper == prefill_pass_tiles(pass.count)) << 9 |
+                               uint32_t(pass.group != prefill_layout.down_input) << 10;
+    task[prefill_word::desc] = uint32_t(desc);
+    task[prefill_word::pass::expert] = pass.expert;
+    task[prefill_word::pass::count] = end - first;
+    task[prefill_word::pass::stage] = prefill_chip_stage(pass.group) + first / 8u * prefill_chip_stride;
+    task[prefill_word::pass::stage_coord] = PHYS_RD32(TT_L1_PREFILL_STAGE_COORD_ADDR);
+    task[prefill_word::pass::stage_src] = PHYS_RD32(TT_L1_PREFILL_STAGE_SRC_ADDR);
     for (uint32_t i = first; i < end; ++i) {
-        task[8u + i - first] = pass.row[i] << 2 | pass.rank[i];
+        task[prefill_word::pass::rows + i - first] = pass.row[i] << 2 | pass.rank[i];
     }
-    return prefill_partner_send(7u + end - first, pass.row[end - 1u] << 2 | pass.rank[end - 1u], 0u, 0u, helper);
+    return prefill_partner_send(prefill_word::pass::rows - 1u + end - first,
+                                pass.row[end - 1u] << 2 | pass.rank[end - 1u], 0u, 0u, helper);
 }
 
 // A pass's exchange finished, then its down projections: this shard's rows here, the other groups' on the helpers.
@@ -4120,7 +4753,7 @@ static void prefill_pass_down(volatile uint32_t *desc, const PrefillPass &pass) 
     for (uint32_t g = 0; g < groups; ++g) {
         tiles.column[g] = prefill_pass_owner(pass.count, pass.group, g, tiles.base[g]);
     }
-    exchange_finish(pass.group, TT_PREFILL_DIM_GROUP_BYTES, groups, false, TT_PREFILL_PASS_STAGE_L1_ADDR, &tiles);
+    exchange_finish(pass.group, TT_PREFILL_DIM_GROUP_BYTES, groups, false, TT_PREFILL_PASS_STAGE_L1_ADDR, &tiles, 1u);
     noc_wait_outstanding_id0(); // this chip's columns are at their owners
     profile_stage(TT_PROFILE_SWIGLU);
     for (uint32_t helper = 0; pass.keep < pass.count && helper < prefill_helpers(); ++helper) {
@@ -4134,7 +4767,7 @@ static void prefill_pass_down(volatile uint32_t *desc, const PrefillPass &pass) 
 // TT_L1_PREFILL_PARTNER_DONE_ADDR (read back before the NoC reads it).
 static void prefill_partner_done(const volatile uint32_t *task, uint32_t worker) {
     noc_wait_outstanding_id0();
-    const uint32_t sequence = task[0];
+    const uint32_t sequence = task[prefill_word::sequence];
     const uint32_t done =
         TT_L1_PREFILL_PARTNER_DONE_ADDR + (mesh_shard_index() / TT_MAX_GLOBAL_SHARDS - 1u) * sizeof(uint32_t);
     PHYS_WR32(done, sequence);
@@ -4149,32 +4782,34 @@ static void prefill_partner_done(const volatile uint32_t *task, uint32_t worker)
 [[gnu::cold, gnu::noinline]] static void prefill_partner_task(const volatile uint32_t *task) {
     const uint32_t shard = mesh_shard_index() % TT_MAX_GLOBAL_SHARDS;
     const uint32_t worker = PHYS_RD32(TT_L1_PARTNER_COORD_ADDR);
-    volatile uint32_t *desc = (volatile uint32_t *)task[2];
-    if (task[1] == 2u || task[1] == 3u) {
-        if (task[1] == 2u) {
+    volatile uint32_t *desc = (volatile uint32_t *)task[prefill_word::desc];
+    if (task[prefill_word::kind] >= 2u && task[prefill_word::kind] <= 4u) {
+        if (task[prefill_word::kind] == 2u) {
             prefill_partner_attention(task, worker);
-        } else {
+        } else if (task[prefill_word::kind] == 3u) {
             prefill_partner_kv(task, worker);
+        } else if constexpr (MESH_SHARD_COUNT > TT_GPT_OSS_KV_HEADS) {
+            prefill_partner_combine(task, worker); // posted only with a spread cache
         }
         prefill_partner_done(task, worker);
         return;
     }
-    PHYS_WR32(TT_L1_PREFILL_STAGE_COORD_ADDR, task[6]);
-    PHYS_WR32(TT_L1_PREFILL_STAGE_SRC_ADDR, task[7]);
+    PHYS_WR32(TT_L1_PREFILL_STAGE_COORD_ADDR, task[prefill_word::pass::stage_coord]);
+    PHYS_WR32(TT_L1_PREFILL_STAGE_SRC_ADDR, task[prefill_word::pass::stage_src]);
     PrefillPass pass;
-    pass.expert = task[3];
-    pass.count = task[4];
+    pass.expert = task[prefill_word::pass::expert];
+    pass.count = task[prefill_word::pass::count];
     pass.keep = pass.count;
-    pass.group = prefill_pass_set(task[1] >> 10 & 1u);
-    pass.chained = task[1] >> 8 & 1u;
-    pass.chain_last = task[1] >> 9 & 1u;
+    pass.group = prefill_pass_set(task[prefill_word::kind] >> 10 & 1u);
+    pass.chained = task[prefill_word::kind] >> 8 & 1u;
+    pass.chain_last = task[prefill_word::kind] >> 9 & 1u;
     pass.hidden = tt_expert_hidden_slice(pass.expert, shard, MESH_SHARD_COUNT, MESH_PEER_COUNT);
     for (uint32_t i = 0; i < pass.count; ++i) {
-        pass.row[i] = task[8u + i] >> 2;
-        pass.rank[i] = task[8u + i] & 3u;
+        pass.row[i] = task[prefill_word::pass::rows + i] >> 2;
+        pass.rank[i] = task[prefill_word::pass::rows + i] & 3u;
     }
     const uint32_t groups = (pass.count + 7u) / 8u;
-    if ((task[1] & 0xFFu) == 0u) {
+    if ((task[prefill_word::kind] & 0xFFu) == 0u) {
         for (uint32_t i = 0; i < pass.count; ++i) {
             prefill_read_input(pass.row[i], i);
         }
@@ -4183,14 +4818,23 @@ static void prefill_partner_done(const volatile uint32_t *task, uint32_t worker)
         const uint32_t offset = pass.hidden.first * TT_MVMUL_GROUP_ROW_BYTES;
         // Its columns of the chip stage: from the chip's first block on.
         const uint32_t stage =
-            task[5] + offset -
+            task[prefill_word::pass::stage] + offset -
             tt_hidden_block_bound(shard - shard % MESH_PEER_COUNT, MESH_SHARD_COUNT) * TT_MVMUL_GROUP_ROW_BYTES;
-        for (uint32_t g = 0; g < groups; ++g) {
+        for (uint32_t g = 0; MESH_SHARD_COUNT > MESH_PEER_COUNT && g < groups; ++g) {
             noc_write_from_l1_async(worker, stage + g * prefill_chip_stride,
                                     pass.group + g * TT_PREFILL_DIM_GROUP_BYTES + offset,
                                     pass.hidden.count * TT_MVMUL_GROUP_ROW_BYTES);
         }
     } else {
+        if (MESH_SHARD_COUNT == MESH_PEER_COUNT) {
+            uint32_t offset[prefill_pass_rows / 8u];
+            uint32_t size[prefill_pass_rows / 8u];
+            for (uint32_t g = 0; g < groups; ++g) {
+                offset[g] = pass.hidden.first * TT_MVMUL_GROUP_ROW_BYTES;
+                size[g] = pass.hidden.count * TT_MVMUL_GROUP_ROW_BYTES;
+            }
+            allgather_strided(pass.group, TT_PREFILL_DIM_GROUP_BYTES, groups, offset, size);
+        }
         prefill_pass_down_rows(desc, pass);
     }
     prefill_partner_done(task, worker);
@@ -4361,6 +5005,7 @@ static void prefill_partner_done(const volatile uint32_t *task, uint32_t worker)
 // tokens before it wrote in that layer, as it would in order.
 static void prefill(uint32_t first_position, uint32_t count, uint32_t layer_count, uint32_t flags) {
     const uint32_t batch = prefill_layout.rows;
+    peer_north = true;
 
     const uint32_t owned =
         TT_MOE_RESIDUAL_L1_ADDR + residual_first(mesh_shard_index(), MESH_SHARD_COUNT) * sizeof(float);
@@ -4369,17 +5014,22 @@ static void prefill(uint32_t first_position, uint32_t count, uint32_t layer_coun
         load_token_embedding(PHYS_RD32(TT_PREFILL_TOKENS_L1_ADDR + t * sizeof(uint32_t)));
         noc_write_from_l1(slot.coord, slot.addr, owned, prefill_slot_bytes());
     }
+    // Across chips the norms' chip stage lies over the embeddings' buffers: every peer is done with them first.
+    if (MESH_SHARD_COUNT > MESH_PEER_COUNT) {
+        allgather_barrier();
+    }
     profile_stage(TT_PROFILE_EMBED);
     for (uint32_t i = 0; i < layer_count; ++i) {
         volatile uint32_t *desc = (volatile uint32_t *)(TT_LAYER_DESC_L1_ADDR + i * TT_LAYER_DESC_BYTES);
 
-        bool posted = false;
+        uint32_t state = 0u;
         for (uint32_t first = 0; first < count; first += batch) {
             const uint32_t rows = count - first < batch ? count - first : batch;
-            posted = prefill_attention(desc, i, first_position, first, rows, count - first - rows, posted);
+            state = prefill_attention(desc, i, first_position, first, rows, count - first - rows, state);
         }
         prefill_moe(desc, count);
     }
+    peer_north = false; // every peer write was waited for (peer_writes_wait)
     if (flags & TT_TOKEN_FLAG_LOGITS) {
         const DramRef slot = prefill_residual_stage(count - 1u);
         noc_wait_outstanding_id0(); // the last row's slot is saved
@@ -4435,14 +5085,13 @@ static void prefill(uint32_t first_position, uint32_t count, uint32_t layer_coun
 
 extern "C" void brisc_main() {
     hw_init();
-    // A partner tile (32 shards) serves its shard and stays out of the shards' barriers. It writes no tile's matvec
+    // A helper tile serves its shard and stays out of the shards' barriers. It writes no tile's matvec
     // input: only its shard's partial save and done word, after a task the shard sends once past this barrier.
-    if (MESH_SHARD_COUNT > TT_GPT_OSS_KV_HEADS && mesh_shard_index() >= TT_MAX_GLOBAL_SHARDS) {
+    if (mesh_shard_index() >= TT_MAX_GLOBAL_SHARDS) {
         attention_helper();
     }
     // Peers gather into the matvec input, where hw_init's code is: none starts a command before every one has left it.
     allgather_barrier();
-    waypoint(0); // the host prints the last waypoint when a command times out
     for (;;) {
         while (!PHYS_RD32(TT_L1_GO_ADDR)) {
             FENCE();

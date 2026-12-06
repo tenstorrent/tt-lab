@@ -39,7 +39,6 @@ static_assert(offsetof(TtPcieExchange, out_sequence) - offsetof(TtPcieExchange, 
 static_assert(offsetof(TtPcieExchange, out_ready) - offsetof(TtPcieExchange, ready) == 16u);
 static_assert(TT_PCIE_EXCHANGE_ADDR + sizeof(TtPcieExchange) <= 1024u * 1024u);
 #define TT_L1_SHARD_INDEX_ADDR 0xE044u
-#define TT_L1_WAYPOINT_ADDR 0xE048u
 #define TT_MAX_GLOBAL_SHARDS 32u
 #define TT_MAX_SHARDS 8u                    // Chip-local peers; global shard identity is separate.
 #define TT_L1_SHARD_COORD_ADDR 0xE050u      // TT_MAX_SHARDS words
@@ -69,8 +68,8 @@ static_assert(TT_PCIE_EXCHANGE_ADDR + sizeof(TtPcieExchange) <= 1024u * 1024u);
 #define TT_L1_PREFILL_STAGE_COORD_ADDR 0xE1B0u
 #define TT_L1_PREFILL_STAGE_SRC_ADDR 0xE1B4u
 #define TT_L1_ALLGATHER_ARRIVE_ADDR 0xE160u // TT_MAX_SHARDS words, indexed by sender
-// At 32 shards each shard has a partner tile (shard index TT_MAX_GLOBAL_SHARDS + the shard's); each holds the other's
-// coordinate. In decode the partner is the shard's attention helper, which attends the second half of the shard's
+// Each shard has a partner tile (shard index TT_MAX_GLOBAL_SHARDS + the shard's); each holds the other's coordinate.
+// In decode at 32 shards the partner is the shard's attention helper, which attends the second half of the shard's
 // quarter. On the shard: the last hand-off's sequence number and the helper's last finished one; on the helper: the
 // hand-off it is given (its sequence number last). The host zeroes the words from TT_L1_HELPER_SEQUENCE_ADDR to the
 // task's end before starting a tile.
@@ -124,7 +123,6 @@ static_assert(TT_PCIE_EXCHANGE_ADDR + sizeof(TtPcieExchange) <= 1024u * 1024u);
 #define TT_L1_TOKEN_LOGITS_SRC_ADDR 0xE040u
 #define TT_L1_TOKEN_LOGITS_MID_ADDR 0xE158u
 #define TT_TOKEN_FLAG_LOGITS 1u
-#define TT_TOKEN_FLAG_PROFILE 2u
 
 #define TT_LAYER_REF_ATTENTION_NORM 0u
 #define TT_LAYER_REF_POST_ATTENTION_NORM 1u

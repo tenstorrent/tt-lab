@@ -120,14 +120,12 @@ def check(values, columns):
 def main():
     for bits in itertools.product((0, 1), repeat=16):
         check(bits, 1)
-    print('PASS: all 65,536 binary 16-element groups')
     rng = random.Random(20260913)
     for _ in range(2000):
         values = list(range(-64, 64))
         rng.shuffle(values)
         check(values, 8)
         check([rng.randrange(-4, 5) for _ in range(128)], 8)
-    print('PASS: 4,000 signed/tied 128-element cases, index integrity and scalar eight-list merge')
     for bits in itertools.product((0, 1), repeat=4):
         values = [bits[r + 2 * s] for s in range(2) for c in range(8) for r in range(2)]
         check32(values)
@@ -135,19 +133,13 @@ def main():
         values = [rng.randrange(-64, 64) for _ in range(32)]
         garbage = [rng.randrange(-1000000, 1000000) for _ in range(96)]
         check32(values, garbage)
-    print('PASS: 32-element network: all binary four-element groups and 4,000 random cases with hostile unused lanes')
     for _ in range(100):
         values = [rng.choice((-float('inf'), -1.0, -0.0, 0.0, 1.0, float('inf'))) for _ in range(128)]
         check(values, 8)
         check32(values[:32], values[32:])
-    print('PASS: signed-zero/infinity and duplicate-value permutation checks (NaN policy not specified)')
-    for name, m in (
-        ('top4 lists', top4_lists(list(range(128)))),
-        ('32 -> eight sorted lists', top4_32(list(range(32)))[0]),
-    ):
-        cycles = 2 * m.ops['SFPSWAP'] + m.ops['SFPTRANSP']
-        print(f'{name}: {dict(m.ops)}, core SFPU cycles={cycles}, '
-              f'without explicit swap NOPs={cycles + m.ops["SFPSWAP"]}')
+    # The costs docs/router-top4.md states: 36 and 8 core SFPU cycles, an SFPSWAP counting two.
+    assert top4_lists(list(range(128))).ops == {'SFPSWAP': 16, 'SFPTRANSP': 4}
+    assert top4_32(list(range(32)))[0].ops == {'SFPSWAP': 3, 'SFPTRANSP': 2}
     prune_check()
 
 
@@ -181,8 +173,7 @@ def prune_check():
     seq = top4_lists(list(range(16)), 1).sequence
     assert valid(seq)
     removable = [i for i in range(len(seq)) if valid(seq[:i] + seq[i + 1:])]
-    print(f'Bit-sliced exhaustive pruning: individually removable operations = {removable}')
-    assert not removable
+    assert not removable, f'individually removable operations: {removable}'
 
 
 if __name__ == '__main__':

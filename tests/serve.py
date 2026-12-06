@@ -26,9 +26,12 @@ import time
 
 
 class Server:
+    logs = []  # each server's stderr, printed only if a test fails
+
     def __init__(self, binary, model_args, extra=()):
+        Server.logs.append(tempfile.TemporaryFile('w+'))
         self.process = subprocess.Popen([binary, 'serve', *model_args, '--fake', '--port', '0', *extra],
-                                        stdout=subprocess.PIPE, text=True)
+                                        stdout=subprocess.PIPE, stderr=Server.logs[-1], text=True)
         line = self.process.stdout.readline()
         if not line.startswith('serve: listening on 127.0.0.1:'):
             raise SystemExit(f'server did not start: {line!r}')
@@ -461,8 +464,13 @@ def main():
         server.stop()
     test_api_key(args.binary, model_args)
     test_stdio(args.binary, model_args)
-    print('serve tests passed')
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except BaseException:
+        for log in Server.logs:
+            log.seek(0)
+            sys.stderr.write(log.read())
+        raise

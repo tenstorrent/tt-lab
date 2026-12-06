@@ -23,6 +23,7 @@
     } while (0)
 
 #define NOC0_BASE 0xFFB20000u
+#define NOC_INSTANCE_OFFSET 0x10000u // NoC 1's registers: NOC0_BASE + this
 #define NOC_OVERLAY_BASE 0xFFB40000u
 #define TENSIX_REGFILE_BASE 0xFFE00000u
 #define TENSIX_INST_BASE 0xFFE40000u

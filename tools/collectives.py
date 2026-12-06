@@ -40,6 +40,7 @@ import argparse
 import ast
 import bisect
 import hashlib
+import io
 from collections import Counter, namedtuple
 from pathlib import Path
 import re
@@ -189,8 +190,8 @@ PROTOCOL = {'noc_write_from_l1_async', 'noc_write_from_l1', 'noc_write_from_l1_w
 CONTROL = re.compile(r'\bTT_(L1_GO_ADDR|L1_SENTINEL_ADDR|L1_CHAIN_\w+|L1_HELPER_(?:SEQUENCE|DONE|TASK)_ADDR|'
                      r'L1_PREFILL_TASK_ADDR|L1_PREFILL_PARTNER_DONE_ADDR|PCIE_EXCHANGE_ADDR|L1_ALLGATHER_\w+)\b')
 # Calls compared in protocol functions but not making a function part of it: completions and DRAM reads.
-OBSERVED = {'noc_wait_outstanding_id', 'noc_wait_outstanding_id0', 'noc_read_to_l1', 'noc_read_to_l1_async',
-            'noc_read_to_l1_async_id'}
+OBSERVED = {'noc_wait_outstanding_id', 'noc_wait_outstanding_id0', 'peer_writes_wait', 'noc_read_to_l1', 'noc_read_to_l1_async',
+            'noc_read_to_l1_async_id', 'l1_wait_reached', 'l1_wait_equal'}
 # No multicast until this tool checks its rectangles (Matt's rule for tt-lab's firmware).
 MULTICAST = re.compile(r'MCAST|BRCST|MULTICAST|NOC_CMD_BRCST|NOC_CTRL_\w*MC', re.I)
 
@@ -247,7 +248,7 @@ def firmware_protocol(source):
     calls = {}
     for name, body in functions.items():
         found = re.findall(r'\b(\w+)\s*(?:<[^;()]*?>)?\s*\(', body)
-        calls[name] = Counter(c for c in found if c in functions and c != name)
+        calls[name] = Counter(c for c in found if (c in functions or c in OBSERVED) and c != name)
     protocol = set(PROTOCOL) | {name for name, body in functions.items() if CONTROL.search(body)}
     changed = True
     while changed:
@@ -747,7 +748,9 @@ class Tile:
         return self.peer
 
     def mesh_peer_coord(self, peer):
-        return self.chip * self.P + peer
+        # A helper's peers are the same helper of each local peer.
+        shard = self.chip * self.P + peer
+        return shard if self.helper is None else self.mesh.helper(shard, self.helper)
 
     def noc_own_coord(self):
         return self.p
@@ -760,7 +763,7 @@ class Tile:
         return self.mesh.helper(coord, column - 1)
 
     def prefill_helpers(self):
-        return self.mesh.helpers if self.S > K.GPT_OSS_KV_HEADS else 0
+        return self.mesh.helpers
 
     def l1(self, coord):
         return ('l1', coord) if isinstance(coord, int) else coord
@@ -795,6 +798,13 @@ class Tile:
     @mirrors('de3dcfd8')
     def noc_write_from_l1_wide_async(self, dst, dst_addr, src_addr, size, value=None, post=None, since=None):
         yield from self.noc_write_from_l1_async(dst, dst_addr, src_addr, size, value, post, since)
+
+    # Counter waits (brisc.cpp's functions of the same names): the counter is (owner, word, poster).
+    def l1_wait_reached(self, counter, target):
+        yield ('wait', counter, target, False)
+
+    def l1_wait_equal(self, counter, value):
+        yield ('wait', counter, value, True)
 
     def noc_wait_outstanding_id(self, nid):
         yield ('noc_wait', nid)
@@ -831,7 +841,7 @@ class Tile:
         for done, count in chunks(size):
             yield from self.noc_read_to_l1_async_id(nid, weight[0], weight[1] + offset + done, stage + done, count)
 
-    @mirrors('b4c01aa5')
+    @mirrors('c1ef93ec')
     def mvmul_blocks_dram(self, weights, weight, output_base, columns, first_block, block_count, b_base,
                           output_block_bytes, ahead, next):
         bfp8 = weights == 'bfp8'
@@ -875,7 +885,7 @@ class Tile:
             yield from self.noc_read_to_l1_async_id(nid, bias[0], bias[1] + block * 32, output, (run_end - block) * 32)
             block = run_end
 
-    @mirrors('0a3f77ee')
+    @mirrors('a219d077')
     def mvmul_bf16_read_ahead(self, next, columns):
         count = 0
         while count < 2 and count < next.blocks:
@@ -909,12 +919,12 @@ class Tile:
         yield from self.wr(src, 4)
         yield from self.noc_write_from_l1_async(coord, addr, src, 4, post=value)
 
-    @mirrors('3954fbbb')
+    @mirrors('28e376d0')
     def mvmul_groups_dram(self, weights, weight, columns, first_block, block_count, tokens, output_block_bytes):
         bfp8 = weights == 'bfp8'
         size = K.BFP8_STRIP_BYTES if bfp8 else columns * 32
         stage_base = K.BFP8_STAGE_L1_ADDR if bfp8 else K.BF16_STAGE_L1_ADDR
-        chain = self.S > K.GPT_OSS_KV_HEADS and bfp8 and self.strip_chain
+        chain = bfp8 and self.strip_chain
         up = self.mesh.chain(self, K.L1_CHAIN_UP_ADDR) if chain else None
         down = self.mesh.chain(self, K.L1_CHAIN_DOWN_ADDR) if chain and not self.strip_chain_last else None
         first_up = self.strip_chain_up
@@ -929,14 +939,14 @@ class Tile:
             strip = first_up + block
             sent = first_down + block
             if up is not None:
-                yield ('wait', (self.p, K.L1_CHAIN_ARRIVED_ADDR, up), strip + 1, False)
+                yield from self.l1_wait_reached((self.p, K.L1_CHAIN_ARRIVED_ADDR, up), strip + 1)
             else:
                 yield from self.noc_wait_outstanding_id(nid)
             if chain and block == 0:
                 yield from self.noc_wait_outstanding_id0()
             spare = (buffer + 2) % 3
             if down is not None:
-                yield ('wait', (self.p, K.L1_CHAIN_CONSUMED_ADDR, down), sent - 2, False)
+                yield from self.l1_wait_reached((self.p, K.L1_CHAIN_CONSUMED_ADDR, down), sent - 2)
                 src = stage_base + buffer * size
                 dst = stage_base + sent % 3 * size
                 for done, count in chunks(size):
@@ -971,29 +981,41 @@ class Tile:
     def allgather_arrive(self, dst_coord):
         yield ('post', (dst_coord, self.arrival, self.p), None)
 
-    @mirrors('de52f648')
+    @mirrors('81de1872')
     def allgather_wait(self, first, count):
         for i in range(first, first + count):
             if i != self.mesh_peer_index():
                 at = K.L1_ALLGATHER_TARGET_ADDR + i * 4
                 self.target[at] = self.target.get(at, 0) + 1
-                yield ('wait', (self.p, K.L1_ALLGATHER_ARRIVE_ADDR + i * 4, self.mesh_peer_coord(i)),
-                       self.target[at], False)
+                yield from self.l1_wait_reached((self.p, K.L1_ALLGATHER_ARRIVE_ADDR + i * 4, self.mesh_peer_coord(i)),
+                                                self.target[at])
 
-    @mirrors('d87a092b')
+    # A write to a local peer on NoC 0 or NoC 1 (whichever way round the column is shorter), both under ID 0: the
+    # model gives them an ID of their own, so only peer_writes_wait (which waits for both NoCs) completes them.
+    @mirrors('8097a89e')
+    def peer_write(self, coord, addr, size):
+        saved, self.write_id = self.write_id, 'peer'
+        yield from self.noc_write_from_l1_async(coord, addr, addr, size)
+        self.write_id = saved
+
+    def peer_writes_wait(self):
+        yield from self.noc_wait_outstanding_id0()
+        yield from self.noc_wait_outstanding_id('peer')
+
+    @mirrors('e9e88834')
     def allgather_group_send(self, base, offset, size, first, count):
         for peer in range(first, first + count):
             if peer == self.mesh_peer_index():
                 continue
             for done, length in chunks(size):
                 at = base + offset + done
-                yield from self.noc_write_from_l1_async(self.mesh_peer_coord(peer), at, at, length)
+                yield from self.peer_write(self.mesh_peer_coord(peer), at, length)
 
-    @mirrors('b4e5c13d')
+    @mirrors('1a98e837')
     def allgather_group_range(self, base, offset, size, first, count):
         if size:
             yield from self.allgather_group_send(base, offset, size, first, count)
-            yield from self.noc_wait_outstanding_id0()
+            yield from self.peer_writes_wait()
         for peer in range(first, first + count):
             if peer != self.mesh_peer_index():
                 yield from self.allgather_arrive(self.mesh_peer_coord(peer))
@@ -1007,19 +1029,21 @@ class Tile:
     def allgather_range(self, base, offset, size):
         yield from self.allgather_group_range(base, offset, size, 0, self.P)
 
-    @mirrors('717e4ff8')
+    @mirrors('05d0455f')
     def allgather_strided(self, base, stride, pieces, offset, size, targets=None):
         for i in range(self.P if targets is None else targets):
             if i != self.mesh_peer_index():
                 for piece in range(pieces):
                     at = base + piece * stride + offset[piece]
-                    yield from self.noc_write_from_l1_async(self.mesh_peer_coord(i), at, at, size[piece])
-        yield from self.noc_wait_outstanding_id0()
+                    yield from self.peer_write(self.mesh_peer_coord(i), at, size[piece])
+        yield from self.peer_writes_wait()
         yield from self.allgather_barrier()
 
     # Exchanges across chips: courier p of chip c sends to chip c + p + 1 and receives from chip c - p - 1.
-    @mirrors('b557a464')
-    def exchange_send(self, base, offset, size, stride, pieces, stage=K.PCIE_STAGE_ADDR, since=None):
+    @mirrors('5e27ad6a')
+    # `noc`: the NoC of the post (1: an expert pass's). Its ID 6 writes and the finish's ID 6 wait are on that NoC,
+    # and only one exchange is open at a time, so ID 6 alone stands for them.
+    def exchange_send(self, base, offset, size, stride, pieces, stage=K.PCIE_STAGE_ADDR, noc=0, since=None):
         chips = self.S // self.P
         if chips == 1:
             return
@@ -1031,7 +1055,7 @@ class Tile:
             if self.exchange_open:
                 yield ('error', 'starts an exchange with another in flight')
             self.exchange_open = True
-            yield ('wait', (self.p, state + EXCHANGE['ready'], send), seq - 1, False)
+            yield from self.l1_wait_reached((self.p, state + EXCHANGE['ready'], send), seq - 1)
             tag = self.exchange_tag if size else 0xFF
             self.exchange_expect = tag
             yield from self.wr(state + EXCHANGE['out_offset'], 8)
@@ -1044,8 +1068,8 @@ class Tile:
                                                          state + EXCHANGE['out_offset'], 8, value=(offset, tag << 24 | size))
             self.write_id = 0
 
-    @mirrors('3318c1ec')
-    def exchange_finish(self, base, stride, pieces, owners=False, stage=K.PCIE_STAGE_ADDR, tiles=None):
+    @mirrors('f278ba39')
+    def exchange_finish(self, base, stride, pieces, owners=False, stage=K.PCIE_STAGE_ADDR, tiles=None, noc=0):
         peers = self.P
         chips = self.S // peers
         if chips == 1:
@@ -1061,7 +1085,7 @@ class Tile:
             yield from self.wr(state + EXCHANGE['out_sequence'], 4)
             yield from self.noc_write_from_l1_wide_async(send, state + EXCHANGE['in_sequence'],
                                                          state + EXCHANGE['out_sequence'], 4, post=seq)
-            yield ('wait', (self.p, state + EXCHANGE['in_sequence'], source), seq, False)
+            yield from self.l1_wait_reached((self.p, state + EXCHANGE['in_sequence'], source), seq)
             in_offset, in_bytes = yield from self.rd(state + EXCHANGE['in_offset'], 8, ('use', stage))
             if in_bytes >> 24 != self.exchange_expect:
                 yield ('error', f'exchange {seq} pairs its tag {self.exchange_expect} with tag {in_bytes >> 24} '
@@ -1076,8 +1100,9 @@ class Tile:
                             yield from self.noc_write_from_l1_async(
                                 self.column_tile(coord, column) if column else coord, tiles.base[piece] + in_offset,
                                 stage + piece * in_bytes, in_bytes, since=('use', stage))
-                        elif not owners or piece == peer:
-                            yield from self.noc_write_from_l1_async(coord, base + piece * stride + in_offset,
+                        elif not owners or piece % peers == peer:
+                            yield from self.noc_write_from_l1_async(coord, base + (piece // peers if owners else
+                                                                                   piece) * stride + in_offset,
                                                                     stage + piece * in_bytes, in_bytes,
                                                                     since=('use', stage))
             yield from self.noc_wait_outstanding_id0()
@@ -1094,7 +1119,7 @@ class Tile:
         yield from self.exchange_send(base, offset, size, stride, pieces)
         yield from self.exchange_finish(base, stride, pieces)
 
-    @mirrors('9c0051b2')
+    @mirrors('bab9607d')
     def rms_norm_to_bf16_vector(self, input, weight, output_base, scalar_addr, next, gathered=False,
                                 weight_l1=K.RMS_WEIGHT_L1_ADDR):
         shard = self.mesh_shard_index()
@@ -1174,7 +1199,7 @@ class Tile:
     def attention_save_addr(self, group, quarter, groups):
         return K.ATTENTION_OUTPUT_SAVE_L1_ADDR + (quarter * groups + group) * K.ATTENTION_PARTIAL_BYTES
 
-    @mirrors('465347b4')
+    @mirrors('05fb9e76')
     def attention_pass(self, cache, sink_first, heads, tokens, first_count, output_base, quarter=0, face_row=0,
                        preloaded=False, half=0, save_groups=0):
         quarters = cache.pieces
@@ -1356,12 +1381,28 @@ class Tile:
         yield from self.noc_write_from_l1_async(helper, task + 12, task + 12, 4, post=sequence)
         return sequence
 
-    @mirrors('75cb91a5')
+    @mirrors('6cfc775e')
     def attention_tokens(self, desc, tokens, first_count, output_base, a, helped=False):
         cache = self.attention_cache(desc)
+        tiles = 1 if helped else 1 + self.prefill_helpers()
+
+        def split(tile):
+            return (tile * tokens + tiles - 1) // tiles
+
+        kept = split(1)
+        upper = [0] * K.MAX_HELPERS
         yield from self.noc_wait_outstanding_id(1)
         if self.S <= K.GPT_OSS_KV_HEADS or cache.pieces == 1:
-            yield from self.attention_pass(cache, a.query_head_first, a.query_heads, tokens, first_count, output_base)
+            helpers = tiles - 1 if self.S <= K.GPT_OSS_KV_HEADS else 0
+            for h in range(helpers):
+                first, end = split(1 + h), split(2 + h)
+                upper[h] = ((yield from self.prefill_partner_attention_post(desc, tokens, first, end, first_count,
+                                                                             a.query_head_first, h))
+                            if first < end else 0)
+            yield from self.attention_pass(cache, a.query_head_first, a.query_heads, kept if helpers else tokens,
+                                           first_count, output_base)
+            for h in range(helpers):
+                yield from self.prefill_partner_wait(upper[h], h)
             return
         head_first = a.query_head_first % K.GPT_OSS_QUERY_GROUP
         sink_first = a.query_head_first - head_first
@@ -1370,13 +1411,6 @@ class Tile:
         helper = helped and first_count > (self.mesh.helper_runs * cache.pieces + a.piece) * run
         yield from self.mark(K.ATTENTION_OUTPUT_SAVE_L1_ADDR)
         sequence = (yield from self.attention_helper_start(desc, first_count, sink_first)) if helper else 0
-        tiles = 1 if helped else 1 + self.prefill_helpers()
-
-        def split(tile):
-            return (tile * tokens + tiles - 1) // tiles
-
-        kept = split(1)
-        upper = [0] * K.MAX_HELPERS
         for h in range(tiles - 1):
             first, end = split(1 + h), split(2 + h)
             upper[h] = ((yield from self.prefill_partner_attention_post(desc, tokens, first, end, first_count,
@@ -1384,14 +1418,19 @@ class Tile:
         yield from self.attention_pass(cache, sink_first, K.GPT_OSS_QUERY_GROUP, kept, first_count, 0, a.piece, 0,
                                        False, halves, tokens)
         if helper:
-            yield ('wait', (self.p, K.L1_HELPER_DONE_ADDR, self.helper_coord(0)), sequence, True)
+            yield from self.l1_wait_equal((self.p, K.L1_HELPER_DONE_ADDR, self.helper_coord(0)), sequence)
         for h in range(tiles - 1):
             yield from self.prefill_partner_wait(upper[h], h)
         yield from self.allgather_group_range(K.ATTENTION_OUTPUT_SAVE_L1_ADDR,
                                               (a.piece << halves) * tokens * K.ATTENTION_PARTIAL_BYTES,
                                               (2 if helper else 1) * tokens * K.ATTENTION_PARTIAL_BYTES,
                                               a.group_first, a.kv_group)
-        for token in range(tokens):
+        for h in range(tiles - 1):
+            first, end = split(1 + h), split(2 + h)
+            upper[h] = ((yield from self.prefill_partner_combine_post(desc, tokens, first, end, first_count,
+                                                                       head_first, a.query_heads, output_base, h))
+                        if first < end else 0)
+        for token in range(kept):
             output = output_base + token * a.query_heads * K.GPT_OSS_HEAD_SIZE * 2
             count = first_count + token
             if helped:
@@ -1400,8 +1439,10 @@ class Tile:
             else:
                 parts = range(min((count + run - 1) // run, cache.pieces))
             yield from self.attention_combine(token, tokens, a.query_heads, output, parts)
+        for h in range(tiles - 1):
+            yield from self.prefill_partner_wait(upper[h], h)
 
-    @mirrors('3f03cf21')
+    @mirrors('481c32ff')
     def attention_helper(self):
         task = K.L1_HELPER_TASK_ADDR
         prefill_task = K.L1_PREFILL_TASK_ADDR
@@ -1440,7 +1481,7 @@ class Tile:
         yield from self.allgather_range(output_base, a.shard * attended_slice, attended_slice)
         yield from self.exchange_across_chips(output_base, chip_first * attended_slice, self.P * attended_slice, 0, 1)
 
-    @mirrors('b947eff1')
+    @mirrors('28ec84e1')
     def attention_phase(self, desc, cache_mask, position, count, q_ahead):
         a = self.attention_shard()
         output_base = K.ATTENTION_OUT_L1_ADDR
@@ -1661,49 +1702,46 @@ class Tile:
         return self.prefill_norm_set_base(row) + self.F['prefill_norm_weight_offset']
 
     def prefill_norm_own(self, row):
-        return (self.prefill_norm_set_base(row) + self.F['prefill_norm_own_offset'] +
-                row % self.F['prefill_norm_rows'] * self.F['prefill_norm_own_bytes'])
+        return K.PREFILL_NORM_INPUT_L1_ADDR + self.F['prefill_norm_own_offset'] + row * self.F['prefill_norm_own_bytes']
 
     def prefill_norm_scalars(self, row):
         return K.RMS_SCALAR_L1_ADDR + (row & 1) * K.MAX_SHARDS * 4
 
-    @mirrors('06ccee77')
-    def prefill_norm_post(self, row, rows, token=None):
+    @mirrors('5cbe3f47')
+    def prefill_norm_post(self, rows, token=None):
         shard = self.mesh_shard_index()
         peers = self.P
         couriers = self.S // peers - 1
         size = self.prefill_slot_bytes()
-        stage = self.prefill_norm_set_base(row) + self.F['prefill_norm_stage_offset']
+        stage = K.PREFILL_NORM_INPUT_L1_ADDR + self.F['prefill_norm_stage_offset']
         if not couriers or rows < 2:
             return False
-        yield from self.mark(self.prefill_norm_input(row))
+        for i in range(0, rows, self.F['prefill_norm_rows']):
+            yield from self.mark(self.prefill_norm_input(i))
         yield from self.mark(stage)
-        for i in range(row, row + rows):
-            if token is None:
-                yield from self.noc_write_from_l1(self.noc_own_coord(), self.prefill_norm_own(i),
-                                                  self.prefill_residual_slot(i), size)
-            else:
-                slot = self.prefill_residual_stage(token + i)
-                yield from self.noc_read_to_l1_async(slot[0], slot[1], self.prefill_norm_own(i), size)
+        for i in range(rows if token is not None else 0):
+            slot = self.prefill_residual_stage(token + i)
+            yield from self.noc_read_to_l1_async(slot[0], slot[1], self.prefill_norm_own(i), size)
         if token is not None:
             yield from self.noc_wait_outstanding_id0()
         owned = self.residual_first(shard, self.S) * 4
         chip_offset = self.residual_first(shard - shard % peers, self.S) * 4
         chip_bytes = self.F['prefill_norm_chip_bytes']
         for i in range(rows):
-            source = self.prefill_norm_own(row + i)
-            yield from self.noc_write_from_l1_async(self.mesh_peer_coord(i), self.prefill_norm_input(row) + owned,
+            source = self.prefill_residual_slot(i) if token is None else self.prefill_norm_own(i)
+            yield from self.noc_write_from_l1_async(self.mesh_peer_coord(i % peers), self.prefill_norm_input(i) + owned,
                                                     source, size)
             for courier in range(couriers):
                 yield from self.noc_write_from_l1_async(self.mesh_peer_coord(courier),
                                                         stage + i * chip_bytes + owned - chip_offset, source, size)
         yield from self.noc_wait_outstanding_id0()
         yield from self.allgather_barrier()
-        yield from self.exchange_send(stage - chip_offset, chip_offset, chip_bytes, chip_bytes, rows, since=stage)
+        yield from self.exchange_send(stage - chip_offset, chip_offset, chip_bytes, chip_bytes, rows, K.PCIE_STAGE_ADDR,
+                                      1, since=stage)
         return True
 
-    @mirrors('ac0d329f')
-    def prefill_norm_group(self, weight, first, end, posted):
+    @mirrors('db8d685b')
+    def prefill_norm_group(self, weight, first, end, posted, barrier):
         if not posted:
             owned = self.residual_first(self.mesh_shard_index(), self.S) * 4
             for row in range(first, end):
@@ -1722,25 +1760,28 @@ class Tile:
             yield from self.rms_norm_to_bf16_vector(self.prefill_norm_input(row), weight, self.prefill_moe_input(row),
                                                     self.prefill_norm_scalars(row), None, True,
                                                     self.prefill_norm_weight(row))
-        yield from self.allgather_group_range(self.prefill_moe_input(row), 0,
-                                              self.F['prefill_input_bytes'] if owner else 0, 0, self.P)
+        if barrier:
+            yield from self.allgather_group_range(self.prefill_moe_input(row), 0,
+                                                  self.F['prefill_input_bytes'] if owner else 0, 0, self.P)
+        elif owner:
+            yield from self.allgather_group_send(self.prefill_moe_input(row), 0, self.F['prefill_input_bytes'], 0,
+                                                 self.P)
+            yield from self.peer_writes_wait()
 
-    @mirrors('9d4faf17')
+    @mirrors('3953f6e3')
     def prefill_norms_ahead(self, first, count):
-        return self.S > self.P and (yield from self.prefill_norm_post(0, min(count, self.F['prefill_norm_rows']),
-                                                                      first))
+        return self.S > self.P and (yield from self.prefill_norm_post(min(count, self.F['prefill_layout.rows']), first))
 
-    @mirrors('c1a00b42')
+    @mirrors('60bc97b5')
     def prefill_norms(self, weight, count, posted=False):
         rows = self.F['prefill_norm_rows']
-        gathered = posted or (yield from self.prefill_norm_post(0, min(count, rows)))
+        gathered = posted or (yield from self.prefill_norm_post(count))
+        if gathered:
+            yield from self.exchange_finish(self.prefill_norm_input(0), self.F['prefill_norm_set'], count, True,
+                                            K.PCIE_STAGE_ADDR, None, 1)
         for group in range(0, count, rows):
             end = min(group + rows, count)
-            if gathered:
-                yield from self.exchange_finish(self.prefill_norm_input(group), 0, end - group, True)
-            following = end < count and (yield from self.prefill_norm_post(end, min(count - end, rows)))
-            yield from self.prefill_norm_group(weight, group, end, gathered)
-            gathered = following
+            yield from self.prefill_norm_group(weight, group, end, gathered, end == count)
 
     def prefill_group_store(self, groups, row, src, columns, since=None):
         yield from self.rd(src, columns * 2, ('use', src) if since is None else since)
@@ -1769,14 +1810,14 @@ class Tile:
         yield from self.prefill_rows_matvec(True, k_weight, k_bias, K.GPT_OSS_DIM, kv_blocks, count, key)
         yield from self.prefill_rows_matvec(False, v_weight, v_bias, K.GPT_OSS_DIM, kv_blocks, count, value)
 
-    @mirrors('7ef7d5db')
+    @mirrors('20f62f42')
     def prefill_partner_kv_post(self, count, k_weight, k_bias, v_weight, v_bias, key, value):
         task = yield from self.prefill_partner_words()
         words = {'kind': 3, 'count': count, 'key': key, 'value': value}
         yield from self.wr(task + 4, 13 * 4)
         return (yield from self.prefill_partner_send(13, value, 0, 0, 0, words))
 
-    @mirrors('b57200a7')
+    @mirrors('7274c7c3')
     def prefill_partner_kv(self, task, worker):
         count = task['count']
         group = self.prefill_group_input()
@@ -1802,7 +1843,7 @@ class Tile:
     def prefill_kv(self, row):
         return K.PREFILL_KV_L1_ADDR + row * 2 * K.ATTENTION_CACHE_ROW_BYTES
 
-    @mirrors('1ca98693')
+    @mirrors('d44669a4')
     def prefill_attention_inputs(self, desc, cache_mask, position, count, query, a, sliding):
         cache = self.attention_cache(desc)
         query_slice = a.query_heads * K.GPT_OSS_HEAD_SIZE * 2
@@ -1821,7 +1862,7 @@ class Tile:
                                                      a.group_first, a.kv_group)
                 yield from self.allgather_group_send(self.prefill_kv(row) + K.ATTENTION_CACHE_ROW_BYTES,
                                                      a.piece * value_slice, value_slice, a.group_first, a.kv_group)
-            yield from self.noc_wait_outstanding_id0()
+            yield from self.peer_writes_wait()
             yield from self.allgather_group_range(0, 0, 0, a.group_first, a.kv_group)
         for row in range(count):
             yield from self.rd(self.prefill_key_f32(row), K.GPT_OSS_HEAD_SIZE * 4, ('use', self.prefill_key_f32(row)))
@@ -1843,7 +1884,7 @@ class Tile:
         if not sliding and a.kv_group > 1:
             yield from self.allgather_group_range(0, 0, 0, a.group_first, a.kv_group)
 
-    @mirrors('31d4d155')
+    @mirrors('5452a6d9')
     def prefill_sliding_attention(self, desc, layer_index, first, count, query):
         a = self.attention_shard()
         me = self.noc_own_coord()
@@ -1882,42 +1923,11 @@ class Tile:
         if a.kv_group > 1:
             yield from self.allgather_group_range(0, 0, 0, a.group_first, a.kv_group)
 
-    @mirrors('b6ca2372')
-    def prefill_attention_outputs(self, count, a):
-        rows = K.ATTENTION_OUTPUT_SAVE_L1_ADDR
-        slice = a.query_heads * K.GPT_OSS_HEAD_SIZE * 2
-        peers = self.P
-        yield from self.allgather_barrier()
-        yield from self.mark(rows)
-        offsets, sizes = [], []
-        for row in range(count):
-            yield from self.noc_write_from_l1_async(self.noc_own_coord(),
-                                                    rows + row * K.PREFILL_VECTOR_BYTES + a.shard * slice,
-                                                    K.PREFILL_ATTENTION_OUT_L1_ADDR + row * slice, slice,
-                                                    since=('use', K.PREFILL_ATTENTION_OUT_L1_ADDR))
-            offsets.append(a.shard * slice)
-            sizes.append(slice)
-        yield from self.noc_wait_outstanding_id0()
-        yield from self.allgather_strided(rows, K.PREFILL_VECTOR_BYTES, count, offsets, sizes)
-        yield from self.exchange_across_chips(rows, (a.shard - a.shard % peers) * slice, peers * slice,
-                                              K.PREFILL_VECTOR_BYTES, count)
-        for row in range(count):
-            yield from self.prefill_group_store(self.prefill_group_input(), row, rows + row * K.PREFILL_VECTOR_BYTES,
-                                                K.GPT_OSS_QUERY_WIDTH, ('use', rows))
-
-    @mirrors('b7777ac4')
-    def prefill_attention(self, desc, layer_index, first_position, first_token, count, next, posted):
-        shard, shard_count = self.mesh_shard_index(), self.S
-        me = self.noc_own_coord()
-        q_blocks = K.QUERY_ROW_BLOCKS // shard_count
-        kv_blocks = K.KV_ROW_BLOCKS // shard_count
+    @mirrors('6be6390d')
+    def prefill_qkv(self, desc, count):
+        q_blocks = K.QUERY_ROW_BLOCKS // self.S
+        kv_blocks = K.KV_ROW_BLOCKS // self.S
         a = self.attention_shard()
-        yield from self.noc_wait_outstanding_id0()
-        yield from self.noc_read_to_l1_async(None, 0, K.PREFILL_ROPE_L1_ADDR, count * K.PREFILL_ROPE_BYTES)
-        yield from self.prefill_residuals(first_token, count, False)
-        yield from self.prefill_norms(WEIGHT, count, posted)
-        yield from self.mark(self.prefill_group_input())
-        yield from self.prefill_inputs_to_groups(count)
         query, key, value = [], [], []
         for row in range(count):
             query.append(self.prefill_row_output(row))
@@ -1933,20 +1943,70 @@ class Tile:
             yield from self.prefill_partner_wait(kv)
         else:
             yield from self.prefill_kv_matvecs(count, WEIGHT, WEIGHT, WEIGHT, WEIGHT, key, value)
+
+    def prefill_output_rows(self):
+        return K.PREFILL_MOE_INPUT_L1_ADDR
+
+    @mirrors('fb728ed9')
+    def prefill_attention_outputs(self, count, a, desc, next):
+        rows = self.prefill_output_rows()
+        slice = a.query_heads * K.GPT_OSS_HEAD_SIZE * 2
+        peers = self.P
+        yield from self.allgather_barrier()
+        yield from self.mark(rows)
+        offsets, sizes = [], []
+        for row in range(count):
+            yield from self.noc_write_from_l1_async(self.noc_own_coord(),
+                                                    rows + row * K.PREFILL_VECTOR_BYTES + a.shard * slice,
+                                                    K.PREFILL_ATTENTION_OUT_L1_ADDR + row * slice, slice,
+                                                    since=('use', K.PREFILL_ATTENTION_OUT_L1_ADDR))
+            offsets.append(a.shard * slice)
+            sizes.append(slice)
+        yield from self.noc_wait_outstanding_id0()
+        yield from self.allgather_strided(rows, K.PREFILL_VECTOR_BYTES, count, offsets, sizes)
+        yield from self.exchange_send(rows, (a.shard - a.shard % peers) * slice, peers * slice, K.PREFILL_VECTOR_BYTES,
+                                      count, K.PCIE_STAGE_ADDR, 1)
+        if desc is not None:
+            yield from self.prefill_qkv(desc, next)
+        yield from self.exchange_finish(rows, K.PREFILL_VECTOR_BYTES, count, False, K.PCIE_STAGE_ADDR, None, 1)
+        for row in range(count):
+            yield from self.prefill_group_store(self.prefill_group_input(), row, rows + row * K.PREFILL_VECTOR_BYTES,
+                                                K.GPT_OSS_QUERY_WIDTH, ('use', rows))
+
+    @mirrors('2415e686')
+    def prefill_attention(self, desc, layer_index, first_position, first_token, count, next, state):
+        shard, shard_count = self.mesh_shard_index(), self.S
+        me = self.noc_own_coord()
+        a = self.attention_shard()
+        yield from self.noc_wait_outstanding_id0()
+        yield from self.noc_read_to_l1_async(None, 0, K.PREFILL_ROPE_L1_ADDR, count * K.PREFILL_ROPE_BYTES)
+        yield from self.prefill_residuals(first_token, count, False)
+        if not state & PREFILL_READY:
+            yield from self.prefill_norms(WEIGHT, count, bool(state & PREFILL_POSTED))
+            yield from self.mark(self.prefill_group_input())
+            yield from self.prefill_inputs_to_groups(count)
+            state = PREFILL_POSTED if next and (yield from self.prefill_norms_ahead(first_token + count, next)) else 0
+            yield from self.prefill_qkv(desc, count)
+        ahead = min(next, self.F['prefill_layout.rows'])
+        pipelined = bool(state & PREFILL_POSTED)
+        if pipelined:
+            yield from self.prefill_norms(WEIGHT, ahead, True)
+            yield from self.mark(self.prefill_group_input())
+            yield from self.prefill_inputs_to_groups(ahead)
         attended_slice = a.query_heads * K.GPT_OSS_HEAD_SIZE * 2
         yield from self.attention_sinks_read(desc)
         yield from self.mark(K.PREFILL_ATTENTION_OUT_L1_ADDR)
         if layer_index % 2 == 0:
             yield from self.prefill_sliding_attention(desc, layer_index, first_position + first_token, count,
-                                                      query[0])
+                                                      self.prefill_row_output(0))
         else:
-            yield from self.prefill_attention_inputs(desc, FULL_MASK, first_position + first_token, count, query[0], a,
-                                                     False)
+            yield from self.prefill_attention_inputs(desc, FULL_MASK, first_position + first_token, count,
+                                                     self.prefill_row_output(0), a, False)
             yield from self.attention_tokens(desc, count, first_position + first_token + 1,
                                              K.PREFILL_ATTENTION_OUT_L1_ADDR, a)
         peers = self.P
         if shard_count > peers:
-            yield from self.prefill_attention_outputs(count, a)
+            yield from self.prefill_attention_outputs(count, a, desc if pipelined else None, ahead)
         for row in range(count if shard_count == peers else 0):
             yield from self.mark(self.prefill_vector(row))
             yield from self.noc_write_from_l1(me, self.prefill_vector(row) + a.shard * attended_slice,
@@ -1954,17 +2014,21 @@ class Tile:
             yield from self.attention_gather_output(self.prefill_vector(row), a)
             yield from self.prefill_group_store(self.prefill_group_input(), row, self.prefill_vector(row),
                                                 K.GPT_OSS_QUERY_WIDTH)
+        output = [self.prefill_output_rows() + row * K.PREFILL_VECTOR_BYTES if shard_count > peers
+                  else self.prefill_row_output(row) for row in range(count)]
         first_block = tt_residual_block_bound(shard, shard_count)
         block_count = tt_residual_block_bound(shard + 1, shard_count) - first_block
-        ahead = bool(next) and (yield from self.prefill_norms_ahead(first_token + count, next))
-        yield from self.prefill_rows_matvec(True, WEIGHT, WEIGHT, K.GPT_OSS_QUERY_WIDTH, block_count, count, query)
+        after = next - ahead if pipelined else next
+        posted = bool(after) and (yield from self.prefill_norms_ahead(first_token + count + next - after, after))
+        state = (PREFILL_READY if pipelined else 0) | (PREFILL_POSTED if posted else 0)
+        yield from self.prefill_rows_matvec(True, WEIGHT, WEIGHT, K.GPT_OSS_QUERY_WIDTH, block_count, count, output)
         for row in range(count):
             size = self.residual_elements(shard, shard_count) * 4
-            yield from self.rd(query[row], size)
+            yield from self.rd(output[row], size)
             yield from self.rd(self.prefill_residual_slot(row), size)
             yield from self.wr(self.prefill_residual_slot(row), size)
         yield from self.prefill_residuals(first_token, count, True)
-        return ahead
+        return state
 
     def prefill_down_stage(self, row, rank):
         return K.PREFILL_MAX_TOKENS * self.F['prefill_input_bytes'] + (row * 4 + rank) * \
@@ -1992,7 +2056,7 @@ class Tile:
             return set + (2 if self.prefill_helpers() < 3 else 1) * K.PREFILL_DIM_GROUP_BYTES
         return set
 
-    @mirrors('5379131c')
+    @mirrors('20983500')
     def prefill_read_input(self, row, slot):
         input = self.prefill_stage(row * self.F['prefill_input_bytes'])
         yield from self.noc_read_to_l1_async_id(4, input[0], input[1], self.prefill_moe_input(slot),
@@ -2052,7 +2116,7 @@ class Tile:
             yield from self.rd(gate_base + i // 2 * gate_part + K.SWIGLU_EXPERT_BYTES, gate_part)
             yield from self.wr(group + hidden.first * row_bytes, hidden.count * row_bytes)
 
-    @mirrors('c5f40e54')
+    @mirrors('bea705f5')
     def prefill_pass_send(self, p):
         shard, shard_count = self.mesh_shard_index(), self.S
         chip_first = shard - shard % self.P
@@ -2073,10 +2137,11 @@ class Tile:
                                                         p.group + g * K.PREFILL_DIM_GROUP_BYTES + offset[g] + begin,
                                                         size[g])
         yield from self.noc_wait_outstanding_id0()
-        yield from self.allgather_strided(stage, stride, groups, offset, size)
+        gathered = groups if stage != p.group else (p.keep + 7) // 8
+        yield from self.allgather_strided(stage, stride, gathered, offset, size)
         self.exchange_tag = 1 + p.expert
         yield from self.exchange_send(stage - begin, begin, size_all, stride, groups, K.PREFILL_PASS_STAGE_L1_ADDR,
-                                      since=stage)
+                                      noc=1, since=stage)
         self.exchange_tag = 0
         for g in range(groups if stage != p.group else 0):
             column, base = self.prefill_pass_owner(p.count, p.group, g)
@@ -2099,13 +2164,13 @@ class Tile:
                                                     self.F['prefill_layout.down_bytes'])
 
     # Helper tasks: one at a time a helper, each acknowledged with its sequence number.
-    @mirrors('21a9bed1')
+    @mirrors('631f8b75')
     def prefill_helper_done(self, helper):
         return (self.p, K.L1_PREFILL_PARTNER_DONE_ADDR + helper * 4, self.helper_coord(helper))
 
-    @mirrors('4320c9bc')
+    @mirrors('091daa58')
     def prefill_partner_words(self, helper=0):
-        yield ('wait', self.prefill_helper_done(helper), self.prefill_helper_sequence[helper], True)
+        yield from self.l1_wait_equal(self.prefill_helper_done(helper), self.prefill_helper_sequence[helper])
         return K.L1_PREFILL_TASK_ADDR
 
     @mirrors('591b0240')
@@ -2121,11 +2186,11 @@ class Tile:
         yield from self.noc_write_from_l1(partner, task, task, 4, post=sequence)
         return sequence
 
-    @mirrors('0ef1bf2a')
+    @mirrors('7f23eb5a')
     def prefill_partner_wait(self, sequence, helper=0):
-        yield ('wait', self.prefill_helper_done(helper), sequence, False)
+        yield from self.l1_wait_reached(self.prefill_helper_done(helper), sequence)
 
-    @mirrors('a7d2cc43')
+    @mirrors('7f78581b')
     def prefill_partner_attention_post(self, desc, tokens, first, end, first_count, sink_first, helper):
         task = yield from self.prefill_partner_words(helper)
         words = {'kind': 2, 'desc': desc, 'tokens': tokens, 'first': first, 'first_count': first_count,
@@ -2134,19 +2199,59 @@ class Tile:
         return (yield from self.prefill_partner_send(7, end, self.attention_faces(first * K.GPT_OSS_QUERY_GROUP),
                                                      (end - first) * K.ATTENTION_QUERY_FACE_BYTES, helper, words))
 
-    @mirrors('ef65f55e')
+    @mirrors('39d2d740')
+    def prefill_partner_combine_post(self, desc, tokens, first, end, first_count, head_first, heads, output,
+                                     helper):
+        task = yield from self.prefill_partner_words(helper)
+        words = {'kind': 4, 'desc': desc, 'tokens': tokens, 'first': first, 'first_count': first_count,
+                 'head_first': head_first, 'heads': heads, 'output': output, 'end': end}
+        yield from self.wr(task + 4, 9 * 4)
+        return (yield from self.prefill_partner_send(9, end, 0, 0, helper, words))
+
+    @mirrors('5a7e8fa4')
+    def prefill_partner_combine(self, task, worker):
+        tokens, first, end, heads = task['tokens'], task['first'], task['end'], task['heads']
+        row_bytes = heads * K.GPT_OSS_HEAD_SIZE * 2
+        quarters = self.attention_cache(task['desc']).pieces
+        run = self.F['attention_quarter_run']
+        last_count = task['first_count'] + end - 1
+        used = [q for q in range(quarters) if last_count > q * run]
+        for quarter in used:
+            save = self.attention_save_addr(first, quarter, tokens)
+            for done, length in chunks((end - first) * K.ATTENTION_PARTIAL_BYTES):
+                yield from self.noc_read_to_l1_async(worker, save + done, save + done, length)
+        yield from self.noc_wait_outstanding_id0()
+        yield from self.mark(K.ATTENTION_OUTPUT_SAVE_L1_ADDR)
+        for quarter in used:
+            yield from self.wr(self.attention_save_addr(first, quarter, tokens),
+                               (end - first) * K.ATTENTION_PARTIAL_BYTES)
+        for token in range(first, end):
+            count = task['first_count'] + token
+            parts = range(min((count + run - 1) // run, quarters))
+            yield from self.attention_combine(token, tokens, heads, task['output'] + token * row_bytes, parts)
+        yield from self.noc_write_from_l1_async(worker, task['output'] + first * row_bytes,
+                                                task['output'] + first * row_bytes, (end - first) * row_bytes)
+
+    @mirrors('ba8f7c91')
     def prefill_partner_attention(self, task, worker):
         desc, tokens, kept, end = task['desc'], task['tokens'], task['first'], task['end']
         quarter = self.mesh_shard_index() % (self.S // K.GPT_OSS_KV_HEADS)
         yield from self.attention_sinks_read(desc)
         yield from self.noc_wait_outstanding_id(1)
+        if self.S <= K.GPT_OSS_KV_HEADS:
+            row_bytes = K.GPT_OSS_QUERY_GROUP * K.GPT_OSS_HEAD_SIZE * 2
+            output = K.PREFILL_ATTENTION_OUT_L1_ADDR + kept * row_bytes
+            yield from self.attention_pass(self.attention_cache(desc), task['sink_first'], K.GPT_OSS_QUERY_GROUP,
+                                           end - kept, task['first_count'] + kept, output, 0, kept * 8)
+            yield from self.noc_write_from_l1_async(worker, output, output, (end - kept) * row_bytes)
+            return
         yield from self.attention_pass(self.attention_cache(desc), task['sink_first'], K.GPT_OSS_QUERY_GROUP,
                                        end - kept, task['first_count'] + kept, 0, quarter, kept * 8, False, 0, tokens)
         save = self.attention_save_addr(kept, quarter, tokens)
         for done, length in chunks((end - kept) * K.ATTENTION_PARTIAL_BYTES):
             yield from self.noc_write_from_l1_async(worker, save + done, save + done, length)
 
-    @mirrors('53d3ae7b')
+    @mirrors('df492920')
     def prefill_partner_post(self, desc, kind, p, helper):
         first = self.prefill_pass_split(p.count, 1 + helper)
         end = self.prefill_pass_split(p.count, 2 + helper)
@@ -2161,13 +2266,13 @@ class Tile:
         yield from self.wr(task + 4, (7 + end - first) * 4)
         return (yield from self.prefill_partner_send(7 + end - first, 0, 0, 0, helper, words))
 
-    @mirrors('dd2565b8')
+    @mirrors('bd6ad1c5')
     def prefill_pass_down(self, desc, p):
         groups = (p.count + 7) // 8
         owners = [self.prefill_pass_owner(p.count, p.group, g) for g in range(groups)]
         tiles = ExchangeOwners([o[0] for o in owners], [o[1] for o in owners])
         yield from self.exchange_finish(p.group, K.PREFILL_DIM_GROUP_BYTES, groups, False,
-                                        K.PREFILL_PASS_STAGE_L1_ADDR, tiles)
+                                        K.PREFILL_PASS_STAGE_L1_ADDR, tiles, noc=1)
         yield from self.noc_wait_outstanding_id0()
         for helper in range(self.prefill_helpers() if p.keep < p.count else 0):
             yield from self.prefill_partner_post(desc, 1, p, helper)
@@ -2181,16 +2286,18 @@ class Tile:
         yield from self.wr(done, 4)
         yield from self.noc_write_from_l1(worker, done, done, 4, post=sequence)
 
-    @mirrors('fb064eec')
+    @mirrors('d5b12c59')
     def prefill_partner_task(self, task):
         shard = self.mesh_shard_index() % K.MAX_GLOBAL_SHARDS
         worker = self.mesh.shard_of(self)
         words = yield from self.rd(task + 4, 4, 'ever')
-        if words['kind'] in (2, 3):
+        if words['kind'] in (2, 3, 4):
             if words['kind'] == 2:
                 yield from self.prefill_partner_attention(words, worker)
-            else:
+            elif words['kind'] == 3:
                 yield from self.prefill_partner_kv(words, worker)
+            else:
+                yield from self.prefill_partner_combine(words, worker)
             yield from self.prefill_partner_done(task, worker)
             yield from self.mark(K.ATTENTION_QUERY_FACE_L1_ADDR)
             return
@@ -2214,11 +2321,15 @@ class Tile:
             offset = p.hidden.first * K.MVMUL_GROUP_ROW_BYTES
             stage = words['stage'] + offset - tt_hidden_block_bound(shard - shard % self.P, self.S) * \
                 K.MVMUL_GROUP_ROW_BYTES
-            for g in range(groups):
+            for g in range(groups if self.S > self.P else 0):
                 yield from self.noc_write_from_l1_async(worker, stage + g * self.F['prefill_chip_stride'],
                                                         p.group + g * K.PREFILL_DIM_GROUP_BYTES + offset,
                                                         p.hidden.count * K.MVMUL_GROUP_ROW_BYTES)
         else:
+            if self.S == self.P:
+                offset = [p.hidden.first * K.MVMUL_GROUP_ROW_BYTES] * groups
+                size = [p.hidden.count * K.MVMUL_GROUP_ROW_BYTES] * groups
+                yield from self.allgather_strided(p.group, K.PREFILL_DIM_GROUP_BYTES, groups, offset, size)
             yield from self.prefill_pass_down_rows(desc, p)
         yield from self.prefill_partner_done(task, worker)
 
@@ -2331,7 +2442,7 @@ class Tile:
             if chunk_row + 1 == rows:
                 yield from self.prefill_residuals(row - chunk_row, rows, True)
 
-    @mirrors('261ec9df')
+    @mirrors('29672add')
     def prefill(self, first_position, count, layer_count, flags):
         batch = self.F['prefill_layout.rows']
         self.first_position = first_position
@@ -2341,12 +2452,14 @@ class Tile:
             yield from self.rd(K.PREFILL_TOKENS_L1_ADDR + t * 4, 4, 'ever')
             yield from self.load_token_embedding(t)
             yield from self.noc_write_from_l1(slot[0], slot[1], owned, self.prefill_slot_bytes())
+        if self.S > self.P:
+            yield from self.allgather_barrier()
         for i in range(layer_count):
-            posted = False
+            state = 0
             for first in range(0, count, batch):
                 rows = min(count - first, batch)
-                posted = yield from self.prefill_attention(i, i, first_position, first, rows, count - first - rows,
-                                                           posted)
+                state = yield from self.prefill_attention(i, i, first_position, first, rows, count - first - rows,
+                                                          state)
             yield from self.prefill_moe(i, count)
         if flags & K.TOKEN_FLAG_LOGITS:
             slot = self.prefill_residual_stage(count - 1)
@@ -2358,7 +2471,7 @@ class Tile:
     @mirrors('1c15f621')
     def brisc_main(self):
         yield from self.hw_init()
-        if self.S > K.GPT_OSS_KV_HEADS and self.mesh_shard_index() >= K.MAX_GLOBAL_SHARDS:
+        if self.mesh_shard_index() >= K.MAX_GLOBAL_SHARDS:
             yield from self.attention_helper()
         yield from self.allgather_barrier()
         go = (self.p, K.L1_GO_ADDR, self.mesh.host)
@@ -2376,7 +2489,6 @@ class Tile:
             yield ('wait', go, k + 1, True)  # the clear: the host's next GO must come after it
             yield from self.allgather_barrier()
             yield from self.exchange_across_chips(0, 0, 0, 0, 1)
-            yield from self.rd(K.L1_TOKEN_FLAGS_ADDR, 4)  # profile_stage(TT_PROFILE_COMPLETION)
             if self.mesh_shard_index() == 0:
                 yield ('post', (self.p, K.L1_SENTINEL_ADDR, self.p), None)
 
@@ -2384,6 +2496,7 @@ class Tile:
         yield from self.brisc_main()
 
 
+PREFILL_POSTED, PREFILL_READY = 1, 2  # prefill_attention's state (brisc.cpp's prefill_posted, prefill_ready)
 FULL_MASK = 0xFFFFFFFF
 RING_MASK = K.GPT_OSS_SLIDING_WINDOW - 1
 LOGITS = ('host', 'logits')
@@ -2432,7 +2545,7 @@ class Mesh:
         self.peers = F['MESH_PEER_COUNT']
         self.experts = F['MODEL_EXPERT_COUNT']
         self.chips = self.shards // self.peers
-        self.helpers = helpers if self.shards > K.GPT_OSS_KV_HEADS else 0
+        self.helpers = helpers
         self.commands = list(commands)
         self.layers = layers
         self.helper_runs = helper_runs
@@ -2521,11 +2634,7 @@ def check(F, helpers=0, commands=(), tile=Tile, routing='spread', layers=2):
 
 # Races, by buffer and a function on each side: name -> (buffer, function, function, why).
 # The firmware accepts these.
-ACCEPTED = {
-    'profile flag': ('L1_TOKEN_FLAGS', 'brisc_main', 'host_command',
-                     'after the completion barrier a shard reads the profile flag while the host may already write the '
-                     'next command\'s flags; that bit never changes within a run'),
-}
+ACCEPTED = {}
 # Findings not yet fixed in the firmware: reported, not failed, until the fix lands (then the entry must go: an entry
 # no scenario hits fails the run).
 KNOWN = {}
@@ -2538,14 +2647,14 @@ WORKLOADS = {
     'prefill across the wrap, one hot set of experts': (('prefill', 120, 24, 0),),
     'decode with helpers': (('token', 520, 1, 1),),
 }
-# Helper tiles a shard (TTLAB_HELPERS: 1 to 11, 7 by default) at 32 shards.
+# Helper tiles a shard (TTLAB_HELPERS: 1 to 11, 7 by default).
 HELPERS = (1, 2, 3, 7, 11)
 
 
 def scenarios(images, quick=False):
     for name, values in images.items():
         for workload, commands in WORKLOADS.items():
-            for helpers in (0,) if values['MESH_SHARD_COUNT'] <= K.GPT_OSS_KV_HEADS else (1, 7) if quick else HELPERS:
+            for helpers in (1, 7) if quick else HELPERS:
                 routing = 'hot' if 'hot' in workload else 'spread'
                 yield f'{name}, {helpers} helpers, {workload}', values, helpers, commands, routing
 
@@ -2615,6 +2724,20 @@ class Tests(unittest.TestCase):
         source = (ROOT / 'src/brisc.cpp').read_text()
         self.assertEqual(correspondence(source, Path(__file__).read_text()), [])
 
+    def test_task_words(self):
+        # The model's prefill task words are brisc.cpp's prefill_word names (besides the kind's flags and stage_space,
+        # which stands for the stage's coordinate and source words).
+        source = (ROOT / 'src/brisc.cpp').read_text()
+        words = {space: set(re.findall(r'(\w+) = ', names))
+                 for space, names in re.findall(r'namespace (\w+) \{[^\n]*\nconstexpr uint32_t ([^;]*);', source)}
+        tile = next(n for n in ast.parse(Path(__file__).read_text()).body if getattr(n, 'name', '') == 'Tile')
+        for method, space, flags in (('prefill_partner_attention_post', 'attention', set()),
+                                     ('prefill_partner_kv_post', 'kv', set()),
+                                     ('prefill_partner_post', 'pass', {'chained', 'last', 'set', 'stage_space'})):
+            node = next(n for n in tile.body if getattr(n, 'name', '') == method)
+            keys = {k.value for k in next(d for d in ast.walk(node) if isinstance(d, ast.Dict)).keys}
+            self.assertLessEqual(keys - flags, words['prefill_word'] | words[space], method)
+
     def test_workloads(self):
         known = Counter()
         for label, values, helpers, commands, routing in scenarios(self.images, quick=True):
@@ -2635,6 +2758,11 @@ class Tests(unittest.TestCase):
             # A wait the firmware dropped.
             (source.replace('    noc_wait_outstanding_id0(); // this chip\'s columns are at their owners\n', ''),
              r'prefill_pass_down: calls differ .*noc_wait_outstanding_id0 0 vs 1'),
+            # An exact wait made a count reached, and back: the model's wait kind is the firmware's.
+            (source.replace('l1_wait_equal(prefill_helper_done', 'l1_wait_reached(prefill_helper_done'),
+             r'prefill_partner_words: calls differ .*l1_wait_equal 0 vs 1'),
+            (source.replace('l1_wait_reached(prefill_helper_done', 'l1_wait_equal(prefill_helper_done'),
+             r'prefill_partner_wait: calls differ .*l1_wait_equal 1 vs 0'),
             # A new protocol function.
             (source.replace('static void prefill_pass_send(const PrefillPass &pass) {',
                             'static void extra(uint32_t c) {\n    noc_write_from_l1_async(c, 0u, 0u, 4u);\n}\n\n'
@@ -2664,7 +2792,7 @@ class Tests(unittest.TestCase):
 
     def test_gather_without_completion(self):
         # The arrivals overtake the data.
-        tile = mutant('allgather_group_range', lambda t, op: [] if op == ('noc_wait', 0) else [op])
+        tile = mutant('allgather_group_range', lambda t, op: [] if op[0] == 'noc_wait' else [op])
         self.assertFails(self.run_check(tile), r'race on .*allgather_group_send')
 
     def test_skipped_barrier(self):
@@ -2726,17 +2854,17 @@ class Tests(unittest.TestCase):
         self.assertFails(self.run_check(tile, commands=WORKLOADS['decode with helpers']), r'race on')
 
     def test_late_go_clear(self):
-        # GO cleared after the completion exchange instead of before the barrier.
+        # GO cleared when the next command's wait starts instead of before the barrier.
         held = []
 
         def edit(t, op):
             if op == ('write', ('l1', t.p), K.L1_GO_ADDR, 4) or op[0] == 'wait' and op[1][1] == K.L1_GO_ADDR and op[3]:
                 held.append(op)
                 return []
-            if op == ('read', ('l1', t.p), K.L1_TOKEN_FLAGS_ADDR, 4, None) and held:
+            if op[0] == 'wait' and op[1][1] == K.L1_GO_ADDR and held:
                 late = held[:]
                 held.clear()
-                return [op] + late
+                return late + [op]
             return [op]
 
         tile = mutant('brisc_main', edit, who=lambda t: t.p < t.S)
@@ -2773,7 +2901,10 @@ def main():
     Tests.out = args.out
     if args.self_test:
         tests = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
-        return not unittest.TextTestRunner().run(tests).wasSuccessful()
+        output = io.StringIO()
+        passed = unittest.TextTestRunner(output).run(tests).wasSuccessful()
+        sys.stderr.write('' if passed else output.getvalue())
+        return not passed
     failed = False
     images, errors = load_images(args.out)
     errors += correspondence((ROOT / 'src/brisc.cpp').read_text(), Path(__file__).read_text())

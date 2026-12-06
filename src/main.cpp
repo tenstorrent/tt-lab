@@ -398,6 +398,9 @@ int main(int argc, char **argv) {
                 if (!firmware_backend) {
                     throw std::runtime_error("--profile requires --sim or --device");
                 }
+                if (!TT_PROFILE) {
+                    throw std::runtime_error("--profile needs a PROFILE=1 build (make.py --env PROFILE=1)");
+                }
                 tt_enable_profiling();
             }
             if (check) {

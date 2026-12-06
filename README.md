@@ -9,7 +9,7 @@ path from a prompt to the chip's registers is source you can read line by line.
 
 | Model | Chips | Tiles |
 |---|---|---|
-| gpt-oss-20b | one Blackhole (`--chips 1`) | 8 |
+| gpt-oss-20b | one Blackhole (`--chips 1`) | 64: 8 workers with 7 helpers each |
 | gpt-oss-20b or -120b | four Blackhole (`--chips 4`) | 64 a chip: 8 workers with 7 helpers each |
 
 Attention, the expert matvecs, norms and activations all run on the Tensix tiles; four-chip runs
@@ -69,6 +69,14 @@ itself: it resets their RISCs and overwrites their memory. The KMD must support 
 `PIN_PAGES` and, for four chips, `MAP_PEER_BAR`; host DMA needs a translating IOMMU (or physically
 contiguous pages), and four chips need working PCIe peer-to-peer between them.
 
+To keep tt-lab off a Tensix column you don't trust, set `TTLAB_EXTRA_HARVEST` to comma-separated
+`DEVICE:COLUMN` pairs: DEVICE is the `/dev/tenstorrent` index (with `--sim`, the simulator's chip
+index) and COLUMN a physical Tensix column (1-7, 10-16, as in `tt-smi`'s `ENABLED_TENSIX_COL`), e.g.
+`TTLAB_EXTRA_HARVEST=1:2`. Those columns are treated as harvested on top of the firmware's
+harvesting, so workers, helpers and idle tiles use the rest; it can't enable a column the firmware
+turned off. Startup prints each affected chip's mask, and refuses a malformed value or one that
+leaves too few columns.
+
 Other commands: `tokenize` shows a prompt's tokens and `harmony` the Harmony prompt `serve` would
 render for a request; `_out/tt-lab --help` lists every command and option.
 
@@ -99,6 +107,22 @@ come back as `tool_calls` (Chat Completions) or `tool_use` blocks (Messages), an
 back in the next request, which continues from the held context. `serve --fake` answers with a
 fixed reply and needs no model; `--stdio` serves one connection on stdin and stdout.
 
+opencode takes it as a provider in `~/.config/opencode/opencode.json`, run with
+`--model ttlab/gpt-oss`; its tools work, and `limit.context` (serve's `--context`) has it compact
+the conversation before it outgrows the context:
+
+```json
+{
+  "provider": {
+    "ttlab": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {"baseURL": "http://127.0.0.1:8000/v1"},
+      "models": {"gpt-oss": {"tool_call": true, "limit": {"context": 131072, "output": 32000}}}
+    }
+  }
+}
+```
+
 ## Check and simulate
 
 `--check` runs a prompt on the device or simulator and compares it bit for bit with the device
@@ -122,7 +146,8 @@ Options for this work:
 - `--debug-layers N` (with `--check`): run only the first N layers, for quick iteration.
 - `--device-proxy`: generate with the proxy on the host; with `--check`, compare the proxy with
   the CPU reference over the prompt and print the divergence.
-- `--profile`: per-stage device cycles and host timings, with `--sim` or `--device`.
+- `--profile`: per-stage device cycles and host timings, with `--sim` or `--device`; needs a
+  `./make.py --env PROFILE=1` build (a normal build leaves the firmware's stage marks out).
 - `--prefill-chunk N`: prompt tokens per prefill command (default 2,048, the most a command takes).
 - `-p` given more than once, with `--sim`: load the weights once and run each prompt in a process
   forked from the loaded simulator, `-j N` at a time.
@@ -138,17 +163,17 @@ _out/tt-lab run --hf ~/models/gpt-oss-MODEL-hf --device --chips N -p PROMPT -n 1
 
 | Model | Chips | Prefill, 1K | 8K | 32K | 128K |
 |---|---:|---:|---:|---:|---:|
-| gpt-oss-20b | 1 | 686 | 509 | 268 | 92 |
-| gpt-oss-20b | 4 | 1,999 | 1,936 | 1,693 | 1,111 |
-| gpt-oss-120b | 4 | 1,212 | 1,216 | 1,075 | 718 |
+| gpt-oss-20b | 1 | 1,291 | 1,191 | 884 | 433 |
+| gpt-oss-20b | 4 | 2,596 | 2,515 | 2,118 | 1,269 |
+| gpt-oss-120b | 4 | 1,469 | 1,490 | 1,283 | 705 |
 
 | Model | Chips | Decode, short | at 1K | at 8K | at 32K | at 128K |
 |---|---:|---:|---:|---:|---:|---:|
-| gpt-oss-20b | 1 | 95.4 | 93.5 | 83.5 | 61.1 | 29.4 |
-| gpt-oss-20b | 4 | 297.6 | 289.9 | 276.2 | 240.9 | 157.2 |
-| gpt-oss-120b | 4 | 211.6 | 206.5 | 196.1 | 169.3 | 108.4 |
+| gpt-oss-20b | 1 | 95.4 | 93.6 | 83.5 | 61.1 | 29.3 |
+| gpt-oss-20b | 4 | 296.0 | 288.0 | 274.5 | 239.5 | 137.0 |
+| gpt-oss-120b | 4 | 209.7 | 204.8 | 194.4 | 168.1 | 66.6 |
 
-Each 1K and 8K figure is what `run` prints, the median of three runs that agree within 0.1%: wall
+Each 1K and 8K figure is what `run` prints, the median of three runs that agree within 0.2%: wall
 clock with the host's work included, one sequence, greedy. The prompts are real text: 1,013 tokens
 of English prose and 8,169 of C++ source, the Harmony wrapper included. "Decode at 1K" and "at 8K"
 are the 127 tokens that follow those prompts; "short" is the reply to `Hi` (37 tokens for 20b, 102
@@ -157,7 +182,9 @@ for 120b). Loading the weights, not counted above, takes about 11 s for 20b and 
 The 32K and 128K prompts (32,640 and 130,900 tokens: the C++ source repeated) don't fit on a
 command line, so those figures come from `serve --context 131072`, one sequence each: prefill timed
 as `run` times it, decode without the host's argmax (at 8K the two agree within 0.6%).
-On four chips at 128K this system's chips throttle as they warm, so sustained runs can be slower.
+On four chips at 128K this system's chips throttle as they warm, even from a cool start (the
+hottest drops from about 850 to 735 mV partway through the prompt), which lowers those figures,
+decode most; sustained runs can be slower still.
 
 ## Numerics
 

@@ -115,8 +115,9 @@ Return names must match outputs exactly. Required output registers constrain
 allocation directly; no spills are inserted. Input-to-output, tied-operand,
 and masked-merge copies are inserted when needed. A feasible block
 may therefore fail this deliberately simple allocator. Source line annotations
-and the register contract are emitted for auditing. This compiler does not prove
-hardware timing safety: callers still own engine hazards and configuration.
+and the register contract are emitted for auditing. Every fragment is checked
+against the LReg reads BH's interlock misses after a late write. Beyond that,
+callers still own engine hazards and configuration.
 
 --effects prints an effect record per fragment instead of code, derived from
 the emitted instructions rather than from allocation: issued instructions, the
@@ -133,6 +134,7 @@ LReg is written.
 import argparse
 import ast
 import copy
+import io
 from dataclasses import dataclass, field
 from pathlib import Path
 import sys
@@ -155,6 +157,107 @@ class Value:
     fmt: int = 3
     reg: int | None = None
     mod: int = 0
+
+
+def instructions(lines):
+    """A fragment's emitted instructions, as (name, fields, runtime); fields are ints or C++ expressions. A line that
+    is not an instruction the lowering emits returns its text instead."""
+    result = []
+    for text in lines[next(i for i, s in enumerate(lines) if s.startswith("static inline")) + 1:]:
+        text = text.split(" //")[0].strip()
+        if text.startswith("static_assert(") or text in ("}", ""):
+            continue
+        if text.startswith("static constexpr"):
+            break
+        m = (re.fullmatch(r"TTI_(\w+)(?:\((.*)\))?;", text) or
+             re.fullmatch(r"tensix_instruction\(TT_OP_(\w+)\((.*)\)\);", text))
+        if m:
+            fields = []
+            if m[2]:
+                depth, start = 0, 0
+                for i, c in enumerate(m[2] + ","):
+                    depth += (c == "(") - (c == ")")
+                    if c == "," and not depth:
+                        field = m[2][start:i].strip()
+                        fields.append(int(field[:-1]) if re.fullmatch(r"\d+u", field) else field)
+                        start = i + 1
+            result.append((m[1], fields, text.startswith("tensix_instruction")))
+            continue
+        m = re.fullmatch(r"tensix_instruction\(pack_u16\((\w+), TT_OP_SFPLOADI\((\d+)u, 10u, 0u\) >> 16\)\);", text)
+        if not m:
+            return text
+        result.append(("SFPLOADI", [int(m[2]), 10, m[1]], True))
+    return result
+
+
+# BH Vector Unit timing, from the BH ISA doc (tt-isa-documentation BlackholeA0/TensixTile/TensixCoprocessor: SFPMAD.md,
+# SFPSWAP.md and SFPSHFT2.md "Instruction scheduling", SFPSTOCHRND_FloatFloat.md). An instruction takes a cycle. The
+# MAD datapath writes its result a cycle late: the next instruction stalls a cycle if the interlock sees it read that
+# LReg, and gets the old value if it reads it unseen (a missed read, which the lowering prevents with an SFPNOP). The
+# reads the interlock sees are not always the reads made; SFPMAD.md lists every case. Whatever follows SFPSWAP or a
+# rotating SFPSHFT2 waits a cycle. Only the instructions and modes the lowering emits are modeled; any other is refused,
+# so a lowering change can't emit one unchecked.
+LATE_WRITERS = ("SFPMAD", "SFPADD", "SFPMUL", "SFPADDI", "SFPMULI")
+
+
+def lreg_fields(name, fields):
+    """Field positions an emitted instruction reads, writes, and reads as the interlock sees them."""
+    mod = fields[-1] if fields else None
+    if name in ("SFPMAD", "SFPADD", "SFPMUL") and mod in {"SFPMAD": (0, 1), "SFPADD": (0, 2), "SFPMUL": (0,)}[name]:
+        return (0, 1, 2), (3,), (0, 1, 2)
+    if name in ("SFPADDI", "SFPMULI") and mod == 0:
+        return (1,), (1,), (1,)
+    if name in ("SFPLOAD", "SFPSTORE") and fields[1] in (2, 3):  # BF16, FP32: whole-LReg formats
+        return ((), (0,), ()) if name == "SFPLOAD" else ((0,), (), (0,))
+    if name == "SFPLOADI" and fields[1] in (0, 8, 10):
+        # UPPER (8) and LOWER (10) keep half of VD: a read the interlock doesn't see.
+        return ((0,), (0,), ()) if fields[1] else ((), (0,), ())
+    if (name, mod) in (("SFPMOV", 0), ("SFPMOV", 1), ("SFPMOV", 2), ("SFPABS", 1), ("SFPARECIP", 0)):
+        return (1,), (2,), (1,)
+    if name == "SFPIADD" and mod in (1, 5, 9):  # ARG_IMM: VD is written, not read
+        return (1,), (2,), (1,)
+    if name == "SFPSETSGN" and mod == 1:  # ARG_IMM: the interlock sees a VD read that isn't made
+        return (1,), (2,), (1, 2)
+    if name == "SFPSETEXP" and mod == 0:  # exponent from VD, a read the interlock doesn't see
+        return (1, 2), (2,), (1,)
+    if name == "SFPSWAP" and mod in (1, 9):  # min/max compares VC and VD on its first cycle, unseen
+        return (1, 2), (1, 2), ()
+    if name == "SFPSHFT2" and mod == 3:  # SUBVEC_SHFLROR1 reads VC unseen
+        return (1,), (2,), ()
+    if name == "SFP_STOCH_RND" and fields[:3] == [0, 0, 9] and mod == 1:  # nearest to BF16; VB unused but seen
+        return (3,), (4,), (2, 3)
+    if name == "SFPSETCC" and mod in (0, 2, 4, 6):
+        return (1,), (), (1,)
+    if ((name == "SFPTRANSP" and fields == [0, 0, 0, 0]) or (name == "SFPNOP" and not fields) or
+            (name == "SFPENCC" and fields in ([3, 0, 0, 10], [0, 0, 0, 10])) or
+            (name == "SETRWC" and fields[:2] + fields[3:] == [0, 0, 0, 0, 4])):
+        return (), (), ()
+    raise CompileError(f"no Vector Unit timing for {name}{f' mode {mod}' if fields else ''}")
+
+
+def sfpu_timing(code):
+    """Cycles of a fragment's (name, fields) instructions issued back to back, and its missed reads."""
+    cycles, missed, previous = 0, [], None
+    for name, fields in code:
+        reads, _, seen = (set(fields[i] for i in p) for p in lreg_fields(name, fields))
+        if name == "SETRWC":
+            continue
+        cycles += 1
+        if name == "SFPNOP":
+            previous = None
+            continue
+        if name == "SFPTRANSP":
+            reads = seen = set(range(8))
+        if previous:
+            late = (set(previous[1][i] for i in lreg_fields(*previous)[1]) & set(range(8))
+                    if previous[0] in LATE_WRITERS else set())
+            if late & (reads - seen):
+                missed.append(f"{name} right after {previous[0]} writes LReg {sorted(late & (reads - seen))} late")
+            if previous[0] in ("SFPSWAP", "SFPSHFT2") or late & seen:
+                cycles += 1
+        previous = (name, fields)
+    return cycles, missed
+
 
 
 class Compiler:
@@ -347,7 +450,12 @@ class Compiler:
             if fn.name in helpers:
                 continue
             fn.body = expand(fn.body)
-            output.append(self.function(ast.fix_missing_locations(fn)))
+            code = self.function(ast.fix_missing_locations(fn))
+            listing = instructions(code.split("\n"))
+            missed = sfpu_timing([i[:2] for i in listing])[1] if type(listing) is list else []
+            if missed:
+                self.fail(fn, f"timing check: {missed[0]}")
+            output.append(code)
         return "\n\n".join(output) + "\n"
 
     def function(self, fn):
@@ -754,31 +862,11 @@ class Compiler:
             halves.pop(reg, None)
             deps[reg] = (sources, sources) if flags is None else (sources | flags, deps[reg][1])
 
-        for text in lines[next(i for i, s in enumerate(lines) if s.startswith("static inline")) + 1:]:
-            text = text.split(" //")[0].strip()
-            if text.startswith("static_assert(") or text in ("}", ""):
-                continue
-            if text.startswith("static constexpr"):
-                break
-            m = (re.fullmatch(r"TTI_(\w+)(?:\((.*)\))?;", text) or
-                 re.fullmatch(r"tensix_instruction\(TT_OP_(\w+)\((.*)\)\);", text))
-            if m:
-                op = m[1]
-                fields = []
-                if m[2]:
-                    depth, start = 0, 0
-                    for i, c in enumerate(m[2] + ","):
-                        depth += (c == "(") - (c == ")")
-                        if c == "," and not depth:
-                            field = m[2][start:i].strip()
-                            fields.append(int(field[:-1]) if re.fullmatch(r"\d+u", field) else field)
-                            start = i + 1
-            else:
-                m = re.fullmatch(r"tensix_instruction\(pack_u16\(\w+, TT_OP_SFPLOADI\((\d+)u, 10u, 0u\) >> 16\)\);", text)
-                if not m:
-                    return f"{name}\n  opaque: unrecognized line {text!r}"
-                op, fields = "SFPLOADI", [int(m[1]), 10, "runtime"]
-            counts["runtime" if text.startswith("tensix_instruction") else "static"] += 1
+        code = instructions(lines)
+        if type(code) is str:
+            return f"{name}\n  opaque: unrecognized line {code!r}"
+        for op, fields, runtime in code:
+            counts["runtime" if runtime else "static"] += 1
             counts[op] = counts.get(op, 0) + 1
             mod = fields[-1] if fields else None
             if op in ("SFPLOAD", "SFPSTORE"):
@@ -1580,6 +1668,61 @@ def test_reduce(x):
                 stored[a[3]] = regs[a[0]][:]
         self.assertEqual(stored, {0: expected})
 
+    def test_timing_check(self):
+        mad = ("SFPMAD", [0, 1, 2, 3, 0])  # writes LReg 3 a cycle late
+        def after(*code):
+            return sfpu_timing([mad, *code])
+        self.assertEqual(after(("SFPADD", [10, 3, 0, 4, 0])), (3, []))
+        self.assertEqual(sfpu_timing([("SFPADDI", [16256, 3, 0]), ("SFPMULI", [16256, 3, 0])]), (3, []))
+        self.assertEqual(after(("SFPNOP", []), ("SFPSHFT2", [0, 3, 3, 3]), ("SFPLOAD", [0, 3, 0, 0])), (5, []))
+        self.assertEqual(after(("SETRWC", [0, 0, 2, 0, 0, 4]), ("SFPSTORE", [3, 3, 0, 0])), (3, []))
+        # Each case SFPMAD.md's "Instruction scheduling" lists, in its order, in the modes the lowering emits.
+        # SFPAND/SFPOR (USE_VB), SFPSHFT, SFPCONFIG and SFPSETMAN are never emitted.
+        for name, fields in (("SFPAND", [0, 3, 4, 1]), ("SFPOR", [0, 3, 4, 1]), ("SFPSHFT", [0, 3, 4, 0]),
+                             ("SFPCONFIG", [0, 0, 0]), ("SFPSETMAN", [0, 3, 4, 0])):
+            self.assertRaises(CompileError, after, (name, fields))
+        # SFPARECIP: RECIP reads VC, seen; COND_RECIP (reads VB unseen) and EXP are refused.
+        self.assertEqual(after(("SFPARECIP", [0, 3, 4, 0])), (3, []))
+        for mod in (1, 2):
+            self.assertRaises(CompileError, after, ("SFPARECIP", [3, 4, 5, mod]))
+        # SFPIADD: only ARG_IMM forms, which read VC alone; the VD-reading forms are refused.
+        for mod in (1, 5, 9):
+            self.assertEqual(after(("SFPIADD", [1, 4, 3, mod])), (2, []))
+            self.assertEqual(after(("SFPIADD", [1, 3, 4, mod])), (3, []))
+        for mod in (0, 2, 4, 6):
+            self.assertRaises(CompileError, after, ("SFPIADD", [0, 4, 3, mod]))
+        # SFPSETEXP without ARG_IMM misses its VD read; SFPSETSGN with ARG_IMM stalls on a VD it doesn't read.
+        self.assertEqual(after(("SFPSETEXP", [0, 9, 3, 0]))[1], ["SFPSETEXP right after SFPMAD writes LReg [3] late"])
+        self.assertEqual(after(("SFPSETEXP", [0, 3, 4, 0])), (3, []))
+        self.assertEqual(after(("SFPSETSGN", [1, 4, 3, 1])), (3, []))
+        for name, mod in (("SFPSETEXP", 1), ("SFPSETEXP", 2), ("SFPSETSGN", 0)):
+            self.assertRaises(CompileError, after, (name, [0, 4, 3, mod]))
+        # SFPSWAP min/max misses both reads, then stalls its successor; SWAP mode is refused.
+        for mod in (1, 9):
+            self.assertEqual(len(after(("SFPSWAP", [0, 3, 4, mod]))[1]), 1)
+            self.assertEqual(len(after(("SFPSWAP", [0, 4, 3, mod]))[1]), 1)
+            self.assertEqual(after(("SFPSWAP", [0, 4, 5, mod]), ("SFPMOV", [0, 4, 6, 0])), (4, []))
+        self.assertRaises(CompileError, after, ("SFPSWAP", [0, 4, 3, 0]))
+        # SFPSHFT2: SUBVEC_SHFLROR1 misses its VC read and stalls its successor; the other modes are refused.
+        self.assertEqual(len(after(("SFPSHFT2", [0, 3, 4, 3]))[1]), 1)
+        self.assertEqual(after(("SFPSHFT2", [0, 4, 3, 3]), ("SFPMOV", [0, 3, 5, 0])), (4, []))
+        for mod in (0, 1, 2, 4, 5, 6):
+            self.assertRaises(CompileError, after, ("SFPSHFT2", [0, 3, 4, mod]))
+        # SFPLOADI UPPER/LOWER keep a half the late write makes unpredictable; SFPLOAD's half formats are refused.
+        for mod in (8, 10):
+            self.assertEqual(len(after(("SFPLOADI", [3, mod, 1]))[1]), 1)
+            self.assertEqual(after(("SFPLOADI", [4, mod, 1])), (2, []))
+        self.assertEqual(after(("SFPLOADI", [3, 0, 1])), (2, []))
+        for fmt in (14, 15):
+            self.assertRaises(CompileError, after, ("SFPLOAD", [3, fmt, 0, 0]))
+        # SFPSTOCHRND reads VC; its unused VB is LReg 9, which never stalls. SFPMAD's indirect modes are refused.
+        self.assertEqual(after(("SFP_STOCH_RND", [0, 0, 9, 3, 5, 1])), (3, []))
+        self.assertEqual(after(("SFP_STOCH_RND", [0, 0, 9, 4, 5, 1])), (2, []))
+        self.assertRaises(CompileError, after, ("SFP_STOCH_RND", [0, 0, 3, 4, 5, 1]))
+        self.assertEqual(sfpu_timing([("SFPMAD", [0, 1, 2, 9, 0]), ("SFP_STOCH_RND", [0, 0, 9, 4, 5, 1])]), (2, []))
+        for mod in (4, 8):
+            self.assertRaises(CompileError, sfpu_timing, [("SFPMAD", [0, 1, 2, 3, mod])])
+
     def test_setrwc(self):
         for dst in (0, 1, 15):
             code = Compiler().compile(f'''@sfpu(inputs={{'x':3}},outputs={{'x':3}},preserve=(0,1,2,4,5,6,7))
@@ -1989,7 +2132,11 @@ def main():
     parser.add_argument("--effects", action="store_true")
     args = parser.parse_args()
     if args.self_test:
-        return not unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful()
+        tests = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
+        output = io.StringIO()
+        passed = unittest.TextTestRunner(output).run(tests).wasSuccessful()
+        sys.stderr.write("" if passed else output.getvalue())
+        return not passed
     if args.input is None:
         parser.error("input .sfpu file required")
     try:

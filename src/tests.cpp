@@ -671,8 +671,11 @@ void test_proxy_matvec() {
             }
         }
     }
-    std::printf("proxy matvec digest: %08x\n", digest);
-    check(digest == 0xac18c694u, "proxy matvec digest mismatch");
+    if (digest != 0xac18c694u) {
+        char message[64];
+        std::snprintf(message, sizeof(message), "proxy matvec digest %08x, expected ac18c694", digest);
+        throw std::runtime_error(message);
+    }
 }
 
 void test_mxfp4() {
