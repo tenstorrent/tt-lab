@@ -8,7 +8,7 @@ Usage: python3 tests/serve.py TT_LAB --hf CHECKPOINT_DIR [--fuzz N]
 
 Starts the server on a free port of 127.0.0.1, checks its routes, limits and connection handling over real sockets,
 sends N mutated requests (--fuzz, default 2000) and checks it still answers, then stops it with SIGTERM and checks it
-exits 0. Server and client must share a network namespace (one sandboxed command, one pool task).
+exits 0. Server and client must share a network namespace with loopback.
 """
 
 import argparse

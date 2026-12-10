@@ -318,18 +318,12 @@ void matmul_add_mxfp4_selected_transposed(const Mxfp4Matrix &matrix, const CpuTe
     }
 }
 
-void matmul_add_f32(const CpuTensor &matrix, const CpuTensor &bias, const float *input, size_t token_count,
-                    float *output, float *workspace, float *transposed_input) {
+namespace {
+
+void matmul_add_f32(const CpuTensor &matrix, const float *bias_values, size_t token_count, float *output,
+                    float *workspace, const float *transposed_input) {
     const size_t columns = size_t(matrix.shape[0]);
     const size_t rows = size_t(matrix.shape[1]);
-    const float *bias_values = (const float *)bias.data;
-
-    for (size_t token = 0; token < token_count; ++token) {
-        for (size_t column = 0; column < columns; ++column) {
-            transposed_input[column * token_count + token] = input[token * columns + column];
-        }
-    }
-
     const float *weights = (const float *)matrix.data;
     for (size_t row = 0; row < rows; ++row) {
         const float bias_value = bias_values[row];
@@ -348,8 +342,6 @@ void matmul_add_f32(const CpuTensor &matrix, const CpuTensor &bias, const float 
         }
     }
 }
-
-namespace {
 
 void matmul_add_bf16(const CpuTensor &matrix, const float *bias_values, size_t token_count, float *output,
                      float *workspace, const float *transposed_input) {
@@ -392,7 +384,9 @@ void matmul_add(const CpuTensor &matrix, const CpuTensor &bias, const float *inp
             transposed_input[column * token_count + token] = input[token * columns + column];
         }
     }
-    if (matrix.type == tensor_bf16) {
+    if (matrix.type == tensor_f32) {
+        matmul_add_f32(matrix, (const float *)bias.data, token_count, output, workspace, transposed_input);
+    } else if (matrix.type == tensor_bf16) {
         matmul_add_bf16(matrix, (const float *)bias.data, token_count, output, workspace, transposed_input);
     } else {
         throw std::runtime_error("matmul of an unsupported tensor type");

@@ -137,6 +137,7 @@ class GptOssModel {
     void store_kv(Layer &layer, size_t position, const float *key, const float *value);
     void attention_from_cache(const Layer &layer, size_t layer_index, size_t position, const float *query,
                               float *output);
+    void select_experts(const float *router, size_t *experts, float *weights);
     void moe(const Layer &layer, const float *input, float *output, size_t layer_index, size_t position);
     void moe_batch(const Layer &layer, const float *input, float *output, size_t layer_index, size_t count);
     void dump(size_t position, size_t layer, std::string_view name, const float *values, size_t count) const;

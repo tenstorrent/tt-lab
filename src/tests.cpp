@@ -221,7 +221,7 @@ void test_shard_bounds() {
         }
     }
     static_assert(tt_router_shards(TT_GPT_OSS_20B_EXPERTS, 1) == 1);
-    static_assert(tt_router_shards(TT_GPT_OSS_20B_EXPERTS, TT_MAX_SHARDS) == 1);
+    static_assert(tt_router_shards(TT_GPT_OSS_20B_EXPERTS, TT_MAX_SHARDS) == 2);
     static_assert(tt_router_shards(TT_GPT_OSS_120B_EXPERTS, 1) == 1);
     static_assert(tt_router_shards(TT_GPT_OSS_120B_EXPERTS, TT_MAX_SHARDS) == TT_MAX_SHARDS);
     const uint32_t hidden[] = {0, 22, 45, 67, 90, 112, 135, 157, 180};

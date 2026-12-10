@@ -4,16 +4,16 @@
 
 """Offline BH SFPU fragment compiler (Python 3.12+, standard library only).
 
-Usage: python3 tools/sfpu.py kernels.sfpu [-o kernels.inc]
-       python3 tools/sfpu.py kernels.sfpu --effects [-o kernels.effects]
+Usage: python3 tools/sfpu.py kernels.sfpu isa.rs [-o sfpu.rs]
        python3 tools/sfpu.py --self-test
 
 Input is Python-shaped syntax, never executed. Each @sfpu function produces a
-static inline void C++ function. The caller supplies Dst, configuration, enabled
+Rust function for src/fw, its instructions written with isa.rs's structs (the
+compiler works on a C++-shaped form of it first; rust() below). The caller supplies Dst, configuration, enabled
 condition codes, synchronization, and fixed-register inputs. Only LRegs 0..7
 are allocated; 9/10 are zero/one, and 11..14 are caller-configured constants.
 Other LRegs are untouched. preserve reserves writable registers.
-templates=('offset',) declares uint32_t C++ template parameters, separate from
+templates=('offset',) declares uint32_t template parameters (const generics), separate from
 vector arguments. Dst offsets accept affine expressions using +, -, and integer
 multipliers. Parameters are in 0..1023; instantiated offsets are checked with
 static_assert. Template names cannot be assigned or used as vector operands.
@@ -119,16 +119,11 @@ and the register contract are emitted for auditing. Every fragment is checked
 against the LReg reads BH's interlock misses after a late write. Beyond that,
 callers still own engine hazards and configuration.
 
---effects prints an effect record per fragment instead of code, derived from
-the emitted instructions rather than from allocation: issued instructions, the
-LRegs whose entry values reach Dst, flags, or outputs ("in"), outputs, written
-non-output LRegs, the ordered Dst accesses with their AddrMod slots, and the net
-RWC effect. Dst offsets are relative to the caller's Dst base; physical rows,
-columns, and aliasing depend on that base, Dst's mode, and AddrMod contents,
-which are not modeled. LaneConfig is assumed to be at its defaults. Any other
-instruction, mode, or line makes the record "opaque" rather than complete.
-Compilation fails if a result depends on an undeclared LReg or a preserved
-LReg is written.
+Each fragment's effects are derived from the emitted instructions rather than
+from allocation (the LRegs whose entry values reach a result, outputs and
+clobbers, the ordered Dst accesses, the net RWC effect; the self-test reads
+them). Compilation fails if a result depends on an undeclared LReg or a
+preserved LReg is written.
 """
 
 import argparse
@@ -140,8 +135,6 @@ from pathlib import Path
 import sys
 import unittest
 import re
-import subprocess
-import tempfile
 
 
 class CompileError(Exception):
@@ -258,6 +251,164 @@ def sfpu_timing(code):
         previous = (name, fields)
     return cycles, missed
 
+
+# Rust output. The compiler's own form of a fragment is the C++-shaped text above (TTI_<mnemonic>(fields) for a
+# constant instruction, tensix_instruction(TT_OP_<mnemonic>(fields)) for a run-time one, fields in the ISA's order);
+# rust() writes it as src/fw's Rust: each instruction as its struct from src/fw/isa.rs, in `tti!` (constant) or
+# `push` (run-time), template parameters as const generics, static_asserts as const assertions.
+
+# Each instruction's struct in isa.rs and the struct's field for each of the compiler's fields in order (None: a field
+# the ISA has at zero, which the struct doesn't name).
+RUST_STRUCTS = {
+    'SFPLOAD': ('SfpLoad', ('lreg', 'format', 'addr_mod', 'dst_addr')),
+    'SFPSTORE': ('SfpStore', ('lreg', 'format', 'addr_mod', 'dst_addr')),
+    'SFPLOADI': ('SfpLoadI', ('lreg', 'format', 'imm')),
+    'SFPMAD': ('SfpMad', ('a', 'b', 'c', 'dest', 'mode')),
+    'SFPADD': ('SfpAdd', ('a', 'b', 'c', 'dest', 'mode')),
+    'SFPMUL': ('SfpMul', ('a', 'b', 'c', 'dest', 'mode')),
+    'SFPADDI': ('SfpAddI', ('imm', 'dest', 'mode')),
+    'SFPIADD': ('SfpIAdd', ('imm', 'src', 'dest', 'mode')),
+    'SFPMOV': ('SfpMov', (None, 'src', 'dest', 'mode')),
+    'SFPSWAP': ('SfpSwap', (None, 'a', 'b', 'mode')),
+    'SFPSHFT2': ('SfpShft2', ('imm', 'src', 'dest', 'mode')),
+    'SFPTRANSP': ('SfpTransp', (None, None, None, None)),
+    'SFPENCC': ('SfpEnCc', ('imm', None, 'dest', 'mode')),
+    'SFPSETCC': ('SfpSetCc', ('imm', 'src', 'dest', 'mode')),
+    'SFPSETSGN': ('SfpSetSgn', ('imm', 'src', 'dest', 'mode')),
+    'SFPSETEXP': ('SfpSetExp', ('imm', 'src', 'dest', 'mode')),
+    'SFPARECIP': ('SfpARecip', (None, 'src', 'dest', 'mode')),
+    'SFP_STOCH_RND': ('SfpStochRnd', ('rounding', 'imm', 'b', 'src', 'dest', 'mode')),
+    'SFPNOP': ('SfpNop', ()),
+    'SETRWC': ('SetRwc', ('flip', 'cr', 'dst', 'srcb', 'srca', 'set')),
+}
+
+
+class Isa:
+    """What rust() needs of isa.rs: each struct's field types, each enum's variants, each constant set's members."""
+
+    def __init__(self, text):
+        self.fields = {s: dict(re.findall(r'pub (\w+): (\w+),', body))
+                       for s, body in re.findall(r'pub struct (\w+) \{(.*?)\}', text, re.S)}
+        self.enums = {e: [(v, int(x, 0)) for v, x in re.findall(r'(\w+) = (\w+),', body)]
+                      for e, body in re.findall(r'pub enum (\w+) \{(.*?)\}', text, re.S)}
+        self.sets = {}
+        for name, ty, value in re.findall(r'pub const (\w+): (\w+) = (\w+);', text):
+            if ty != 'u32':
+                self.sets.setdefault(ty, []).append((name, int(value, 0)))
+
+    def value(self, ty, text):
+        """A literal field value as its enum variant or named constant(s)."""
+        if ty == 'u32' or not re.fullmatch(r'\d+', text):
+            return text
+        v = int(text)
+        if ty == 'bool':
+            assert v in (0, 1), text
+            return 'true' if v else 'false'
+        if ty in self.enums:
+            names = [n for n, x in self.enums[ty] if x == v]
+            assert names, (ty, v)
+            return f'{ty}::{names[0]}'
+        named = dict((x, n) for n, x in self.sets[ty])
+        if v in named:
+            return named[v]
+        if v == 0:
+            return '0'
+        bits = [n for n, x in self.sets[ty] if x & (x - 1) == 0 and x & v]
+        assert v and sum(x for n, x in self.sets[ty] if n in bits) == v, (ty, v)
+        return ' | '.join(bits)
+
+
+def rust(code, isa):
+    """The compiled fragments (the compiler's text) as a Rust module for src/fw."""
+    used = set()
+
+    def name(n, consts):
+        return n.upper() if n in consts else n
+
+    def instruction(mnemonic, args):
+        if mnemonic not in RUST_STRUCTS:
+            raise CompileError(f'{mnemonic} has no struct in isa.rs')
+        struct, fields = RUST_STRUCTS[mnemonic]
+        assert len(args) == len(fields), (mnemonic, args)
+        used.add(struct)
+        parts = []
+        for field_name, a in zip(fields, args):
+            if field_name is None:
+                assert a == '0', (mnemonic, args)
+                continue
+            ty = isa.fields[struct][field_name]
+            v = isa.value(ty, a)
+            if ty not in ('u32', 'bool'):
+                used.update(re.findall(r'\b[A-Z]\w*', v.split('::')[0]))
+            parts.append(f'{field_name}: {v}')
+        return f'{struct} {{ {", ".join(parts)} }}' if parts else struct
+
+    def arg(text, consts):
+        """One operand as a Rust u32 expression: the compiler writes literals (`3u`), names, uint32_t casts and
+        (aLL + bLL * int64_t(x) ...) offsets; uint32_t arithmetic wraps in both languages (Rust release builds)."""
+        text = text.strip()
+        wide = 'LL' in text
+        text = re.sub(r'(-?\d+)LL\b', r'\1i64', text)
+        text = re.sub(r'\bint64_t\((\w+)\)', r'(\1 as i64)', text)
+        text = re.sub(r'\buint32_t\(', '(', text)
+        text = re.sub(r'\b(\d+)u\b', r'\1', text)
+        if re.search(r'[^\w\s()+\-*>]', text):
+            raise ValueError(f'operand {text!r}')
+        text = re.sub(r'\b[A-Za-z_]\w*\b', lambda m: name(m[0], consts) if m[0] not in ('as', 'i64') else m[0], text)
+        return f'({text}) as u32' if wide else text
+
+    lines = []
+    consts, runtime = [], []
+    for raw in code.splitlines():
+        line = raw.strip()
+        comment = ''
+        if '; //' in line:
+            line, comment = line.split('; //', 1)
+            line += ';'
+            comment = ' //' + comment
+        if not line:
+            lines.append('')
+        elif line.startswith('//'):
+            lines.append(raw)
+        elif m := re.fullmatch(r'template<(.*)>', line):
+            consts = [p.split()[-1] for p in m[1].split(',')]
+        elif m := re.fullmatch(r'static inline void (\w+)\((.*)\) \{', line):
+            params = [p.split()[-1] for p in m[2].split(',') if p.strip() and p.strip() != 'void']
+            runtime = params
+            generics = '<' + ', '.join(f'const {c.upper()}: u32' for c in consts) + '>' if consts else ''
+            lines += ['#[inline(always)]', f'pub fn {m[1]}{generics}({", ".join(f"{p}: u32" for p in params)}) {{']
+        elif m := re.fullmatch(r'static constexpr uint32_t (\w+) = (\d+)u;', line):
+            lines.append(f'pub const {m[1].upper()}: u32 = {m[2]};')
+        elif line == '}':
+            lines.append('}')
+            consts, runtime = [], []
+        elif m := re.fullmatch(r'static_assert\((.*), (".*")\);', line):
+            cond = re.sub(r'\((-?\d+)LL \+ 1LL \* int64_t\((\w+)\)\)',
+                          lambda t: f'({t[1]}i64 + {name(t[2], consts)} as i64)', m[1])
+            cond = re.sub(r'\b(\w+) < (\d+)u\b', lambda t: f'{name(t[1], consts)} < {t[2]}', cond)
+            lines.append(f'    const {{ assert!({cond}, {m[2]}) }};')
+        elif m := re.fullmatch(r'TTI_(\w+)(?:\((.*)\))?;', line):
+            args = [arg(a, consts) for a in m[2].split(',')] if m[2] else []
+            if any(re.search(rf'\b{p}\b', a) for a in args for p in runtime):
+                raise ValueError(f'run-time operand in a constant instruction: {line}')
+            lines.append(f'    tti!({instruction(m[1], args)});{comment}')
+        elif m := re.fullmatch(r'tensix_instruction\(TT_OP_(\w+)\((.*)\)\);', line):
+            args = [arg(a, consts) for a in m[2].split(',')]
+            lines.append(f'    push({instruction(m[1], args)});{comment}')
+        elif m := re.fullmatch(r'tensix_instruction\(pack_u16\((\w+), TT_OP_SFPLOADI\((\d+)u, 10u, 0u\) >> 16\)\);',
+                               line):
+            low = instruction('SFPLOADI', [m[2], '10', '0'])
+            lines.append(f'    push(pack_u16({name(m[1], consts)}, {low}.word() >> 16));{comment}')
+        elif m := re.fullmatch(r'tensix_instruction\(TT_OP_SFPLOADI\((\d+)u, (\d+)u, \((\w+) >> 16\)\)\);', line):
+            lines.append(f'    push({instruction("SFPLOADI", [m[1], m[2], f"{name(m[3], consts)} >> 16"])});{comment}')
+        else:
+            raise ValueError(f'unhandled line: {raw}')
+    head = ['// Generated by tools/sfpu.py from src/fw/kernels.sfpu; do not edit.',
+            '#![allow(clippy::identity_op, clippy::erasing_op, clippy::double_parens, dead_code, unused_imports, '
+            'unused_parens)]',
+            'use crate::hw::push;', f'use crate::isa::{{{", ".join(sorted(used, key=lambda n: (n.isupper(), n)))}}};',
+            'use crate::tensix::pack_u16;', '']
+    return '\n'.join(head + lines) + '\n'
 
 
 class Compiler:
@@ -1168,17 +1319,31 @@ def squares(acc0, acc1):
 
 
 class Tests(unittest.TestCase):
-    def run_harness(self, harness):
-        """Build the C++ harness with g++ and run it; both must succeed."""
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'test.cpp'
-            exe = Path(directory) / 'test'
-            path.write_text(harness)
-            result = subprocess.run(['g++', '-std=gnu++20', '-O2', '-Wall', '-Wextra', '-Werror',
-                                     str(path), '-o', str(exe)], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            result = subprocess.run([str(exe)], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
+    def emitted(self, code, name, **values):
+        """Fragment `name`'s instructions as (mnemonic, fields, run-time), each field computed as the C++ form would
+        for these template and argument values (uint32_t arithmetic wraps), after checking its static_asserts."""
+        lines = code.split("\n")
+        start = next(i for i, line in enumerate(lines) if line.startswith(f"static inline void {name}("))
+        block = lines[start:lines.index("}", start) + 1]
+        # A run-time immediate's low half: pack_u16(x, TT_OP_SFPLOADI(r, 10, 0) >> 16) is TT_OP_SFPLOADI(r, 10, x).
+        block = [re.sub(r"pack_u16\((.*), TT_OP_SFPLOADI\((\d+u), 10u, 0u\) >> 16\)", r"TT_OP_SFPLOADI(\2, 10u, \1)", line)
+                 for line in block]
+
+        def value(text):
+            text = re.sub(r"\b(\d+)(?:u|LL)\b", r"\1", str(text)).replace("int64_t(", "(")
+            text = text.replace("&&", " and ").replace("uint32_t(", "_u32(")
+            return eval(text, {"_u32": lambda x: x & 0xFFFFFFFF}, dict(values))
+
+        for line in block:
+            if m := re.fullmatch(r"\s*static_assert\((.*), \".*\"\);", line):
+                self.assertTrue(value(m[1]), line)
+        result = []
+        for mnemonic, fields, runtime in instructions(block):
+            fields = [value(f) for f in fields]
+            if mnemonic == "SFPLOADI":
+                fields[2] &= 0xFFFF  # the 16-bit immediate (pack_u16 takes the low half)
+            result.append((mnemonic, fields, runtime))
+        return result
 
     def test_helper_composition(self):
         helper = '''@sfpu_helper()
@@ -1285,16 +1450,14 @@ def f():
         self.assertIn('TTI_SFPSTORE(9u, 3u, 0u, 1023u)', Compiler().compile('@sfpu()\ndef f():\n    sfpstore(ZERO, 1023)'))
         with self.assertRaisesRegex(CompileError, r'offset must be an integer in 0\.\.1023'):
             Compiler().compile('@sfpu()\ndef f():\n    sfpstore(ZERO, 1024)')
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'test.cpp'
-            for value, valid in ((0, True), (255, True), (256, False), (1024, False)):
-                path.write_text('#include <cstdint>\n'
-                                '#define TTI_SFPLOAD(r,f,m,o) static_assert((o)>=0 && (o)<1024)\n'
-                                '#define TTI_SFPSTORE(r,f,m,o) static_assert((o)>=0 && (o)<1024)\n'
-                                + code + f'\nvoid test() {{ f<{value}>(); }}\n')
-                result = subprocess.run(['g++', '-std=c++20', '-fsyntax-only', str(path)],
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode == 0, valid, result.stderr)
+        for value, valid in ((0, True), (255, True), (256, False), (1024, False)):
+            with self.subTest(value=value):
+                try:
+                    fields = [f for _, fields, _ in self.emitted(code, 'f', offset=value) for f in fields[3:]]
+                    self.assertTrue(all(0 <= f < 1024 for f in fields))
+                    self.assertTrue(valid)
+                except AssertionError:
+                    self.assertFalse(valid)
         for expression in ('unknown', 'offset * offset', 'offset / 2', 'True', 'sfpload(0)'):
             with self.subTest(expression=expression), self.assertRaises(CompileError):
                 Compiler().compile(source.replace('offset * 4 + 2', expression))
@@ -1321,31 +1484,11 @@ def f(row):
         self.assertEqual(code.count('tensix_instruction(TT_OP_'), 2)
         self.assertEqual(code.count('TTI_SFP'), 3)
         self.assertNotIn('static_assert(row', code)
-        header = Path(__file__).resolve().parents[1] / 'src/ckernel_ops.h'
-        harness = f'''#include <cstdint>
-#include <cassert>
-#include "{header}"
-static uint32_t words[5], count, dynamic_count;
-static void immediate(uint32_t word) {{ words[count++]=word; }}
-static void tensix_instruction(uint32_t word) {{ ++dynamic_count; immediate(word); }}
-#undef INSTRUCTION_WORD
-#define INSTRUCTION_WORD(x) immediate(x)
-''' + code + '''
-int main() {
-    const uint32_t rows[] = {0,1,127,2047};
-    for (uint32_t row : rows) {
-        count=dynamic_count=0;
-        f<16,3>(row);
-        assert(count==5 && dynamic_count==2);
-        assert(words[0]==TT_OP_SFPLOAD(0,3,3,16));
-        assert(words[1]==TT_OP_SFPSTORE(0,3,3,row+18));
-        assert(words[2]==TT_OP_SFPLOAD(1,3,0,row*4));
-        assert(words[3]==TT_OP_SFPSTORE(1,3,0,4));
-        assert(words[4]==TT_OP_SFPSTORE(0,3,0,6));
-    }
-}
-'''
-        self.run_harness(harness)
+        for row in (0, 1, 127, 2047):
+            self.assertEqual(self.emitted(code, 'f', base=16, step=3, row=row),
+                             [('SFPLOAD', [0, 3, 3, 16], False), ('SFPSTORE', [0, 3, 3, row + 18], True),
+                              ('SFPLOAD', [1, 3, 0, row * 4], True), ('SFPSTORE', [1, 3, 0, 4], False),
+                              ('SFPSTORE', [0, 3, 0, 6], False)])
         for body in ('row=ZERO', 'x=sfpmul(row,ZERO)', 'x=sfpload(row*row)',
                      'x=sfpload(row/2)', 'x=sfpload(unknown)', 'x=sfploadi(row)',
                      'setrwc(dst=row)', 'x=sfpload(0,addrmod=row)'):
@@ -1469,26 +1612,9 @@ def body(x):
                                   "    x=sfploadi(pattern)\n    return x")
         self.assertEqual(code.count('tensix_instruction(TT_OP_SFPLOADI'), 1)
         self.assertIn('pack_u16(pattern, TT_OP_SFPLOADI(3u, 10u, 0u) >> 16)', code)
-        header = Path(__file__).resolve().parents[1] / 'src/ckernel_ops.h'
-        harness = f'''#include <cstdint>
-#include <cassert>
-#include "{header}"
-static uint32_t words[2], count;
-static uint32_t pack_u16(uint32_t low, uint32_t high) {{ return (low & 65535u) | (high << 16); }}
-static void tensix_instruction(uint32_t word) {{ words[count++]=word; }}
-''' + code + '''
-int main() {
-    for (uint32_t value : {0u, 1u, 0x80000000u, 0x3f800000u, 0x7f800000u, 0x7fc12345u, 0xffffffffu}) {
-        count=0;
-        f(value);
-        assert(count==2);
-        assert(words[0]==TT_OP_SFPLOADI(3,8,value>>16));
-        assert(words[1]==TT_OP_SFPLOADI(3,10,value&65535u));
-    }
-}
-'''
-        harness = '#include <initializer_list>\n' + harness
-        self.run_harness(harness)
+        for value in (0, 1, 0x80000000, 0x3f800000, 0x7f800000, 0x7fc12345, 0xffffffff):
+            self.assertEqual(self.emitted(code, 'f', pattern=value),
+                             [('SFPLOADI', [3, 8, value >> 16], True), ('SFPLOADI', [3, 10, value & 65535], True)])
         for body in ('x=sfploadi(pattern+1)', 'x=sfpload(pattern)', 'x=sfpmul(pattern,sfploadi(0x3f800000))',
                      'x=sfpmuli(sfploadi(0x3f800000),pattern)', 'pattern=sfpload(0)', 'setrwc(dst=pattern)'):
             with self.subTest(body=body), self.assertRaises(CompileError):
@@ -1514,39 +1640,20 @@ def address(maximum,row):
     x = sfpload(sub32(add32(maximum,2),row))
     sfpstore(x,0)
 """)
-        header = Path(__file__).resolve().parents[1] / 'src/ckernel_ops.h'
-        harness = f"""#include <cstdint>
-#include <cassert>
-#include "{header}"
-static uint32_t words[6], count;
-static uint32_t pack_u16(uint32_t low, uint32_t high) {{ return (low & 65535u) | (high << 16); }}
-static void tensix_instruction(uint32_t word) {{ words[count++]=word; }}
-#undef INSTRUCTION_WORD
-#define INSTRUCTION_WORD(x) tensix_instruction(x)
-""" + code + """
-int main() {
-    const uint32_t values[] = {0,1,0x7fffffff,0x80000000,0xffffffff};
-    for (uint32_t a : values) {
-        for (uint32_t b : values) {
-            count=0;
-            f(a,b);
-            assert(count==6);
-            uint32_t sum=a+b, difference=sum-1;
-            assert(words[0]==TT_OP_SFPLOADI(0,8,sum>>16));
-            assert(words[1]==TT_OP_SFPLOADI(0,10,sum&65535));
-            assert(words[3]==TT_OP_SFPLOADI(0,8,difference>>16));
-            assert(words[4]==TT_OP_SFPLOADI(0,10,difference&65535));
-        }
-    }
-    for (uint32_t row=0; row<256; row+=4) {
-        count=0;
-        address(256,row);
-        assert(count==2);
-        assert(words[0]==TT_OP_SFPLOAD(0,3,0,258-row));
-    }
-}
-"""
-        self.run_harness(harness)
+        values = (0, 1, 0x7fffffff, 0x80000000, 0xffffffff)
+        for a in values:
+            for b in values:
+                total = (a + b) & 0xFFFFFFFF
+                difference = (total - 1) & 0xFFFFFFFF
+                code_f = self.emitted(code, 'f', a=a, b=b)
+                self.assertEqual(len(code_f), 6)
+                self.assertEqual([c[:2] for c in code_f[:2] + code_f[3:5]],
+                                 [('SFPLOADI', [0, 8, total >> 16]), ('SFPLOADI', [0, 10, total & 65535]),
+                                  ('SFPLOADI', [0, 8, difference >> 16]),
+                                  ('SFPLOADI', [0, 10, difference & 65535])])
+        for row in range(0, 256, 4):
+            self.assertEqual([c[:2] for c in self.emitted(code, 'address', maximum=256, row=row)],
+                             [('SFPLOAD', [0, 3, 0, 258 - row]), ('SFPSTORE', [0, 3, 0, 0])])
         for body in ('s=add32(a)', 's=add32(a,True)', 's=sub32(a,-1)', 's=add32(a,0x100000000)',
                      's=add32(a=1,b=2)', 's=add32(x,1)', 's=a+1',
                      'x=add32(a,1)', 's=add32(a,1)\n    s=sfpload(0)',
@@ -1598,7 +1705,7 @@ def g():
         self.assertIn('TTI_SFPMOV(0u, 2u, 4u, 2u)', code)
 
     def test_subvector_reduction(self):
-        source = Path(__file__).resolve().parents[1] / 'src/kernels.sfpu'
+        source = Path(__file__).resolve().parents[1] / 'src/fw/kernels.sfpu'
         fn = next(n for n in ast.parse(source.read_text()).body if n.name == 'reduce_subvec_sum')
         code = Compiler().compile(ast.unparse(fn) + '''
 @sfpu(inputs={'x':4},outputs={'x':4},preserve=(1,2,3,5,6,7))
@@ -1627,7 +1734,7 @@ def test_reduce(x):
             self.assertEqual(regs[r], before[r])
 
     def test_squares_reduction(self):
-        source = Path(__file__).resolve().parents[1] / 'src/kernels.sfpu'
+        source = Path(__file__).resolve().parents[1] / 'src/fw/kernels.sfpu'
         nodes = [n for n in ast.parse(source.read_text()).body
                  if n.name in ('reduce_subvec_sum', 'sfpu_squares_reduce_body')]
         code = Compiler().compile('\n'.join(ast.unparse(n) for n in nodes))
@@ -1967,23 +2074,17 @@ def f(a):
     return out
 ''')
 
-    def test_cpp_macros(self):
-        header = Path(__file__).resolve().parents[1] / "src/ckernel_ops.h"
-        production = header.parent / "kernels.sfpu"
-        source = (f'#include <cstdint>\n#include "{header}"\n#undef INSTRUCTION_WORD\n'
-                  '#define INSTRUCTION_WORD(x) static_assert((unsigned(x) & 0xff000000u) != 0)\n'
-                  'static inline void tensix_instruction(uint32_t) {}\n'
-                  'static inline uint32_t pack_u16(uint32_t lo, uint32_t hi) { return (lo & 65535u) | (hi << 16); }\n'
-                  + Compiler().compile(EXAMPLES)
-                  + Compiler().compile(production.read_text(), str(production))
-                  + '\nvoid instantiate() { sfpu_attention_output_body<256, 0>(1u, 2u, 3u, 4u); '
-                    'sfpu_swiglu_body<0>(); sfpu_swiglu_body<2>(); }\n')
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "test.cpp"
-            path.write_text(source)
-            result = subprocess.run(["g++", "-std=gnu++20", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", str(path)],
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
+    def test_rust_output(self):
+        # Every instruction the compiler can emit has its struct in isa.rs, with the fields named here; the production
+        # kernels and the examples translate.
+        root = Path(__file__).resolve().parents[1]
+        isa = Isa((root / "src/fw/isa.rs").read_text())
+        for mnemonic, (struct, fields) in RUST_STRUCTS.items():
+            self.assertEqual(set(isa.fields.get(struct, {})), {f for f in fields if f}, mnemonic)
+        production = root / "src/fw/kernels.sfpu"
+        code = rust(Compiler().compile(production.read_text(), str(production)), isa)
+        self.assertIn("pub fn sfpu_swiglu_body<const ", code)
+        self.assertIn("tti!(SfpLoad {", rust(Compiler().compile(EXAMPLES), isa))
 
     def test_example_dataflow(self):
         # Small exact integers isolate allocation/emission from floating-point numerics.
@@ -2080,7 +2181,7 @@ def f(a):
                 Compiler().compile(source)
 
     def test_effects(self):
-        production = Path(__file__).resolve().parents[1] / 'src/kernels.sfpu'
+        production = Path(__file__).resolve().parents[1] / 'src/fw/kernels.sfpu'
         compiler = Compiler()
         compiler.compile(production.read_text())
         records = {r.split('\n')[0]: r for r in compiler.records}
@@ -2127,9 +2228,9 @@ def f(a):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("input", nargs="?", type=Path)
+    parser.add_argument("isa", nargs="?", type=Path, help="src/fw/isa.rs, the instructions' structs")
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--effects", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         tests = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
@@ -2137,13 +2238,11 @@ def main():
         passed = unittest.TextTestRunner(output).run(tests).wasSuccessful()
         sys.stderr.write("" if passed else output.getvalue())
         return not passed
-    if args.input is None:
-        parser.error("input .sfpu file required")
+    if args.input is None or args.isa is None:
+        parser.error("input .sfpu file and isa.rs required")
     try:
-        compiler = Compiler()
-        result = compiler.compile(args.input.read_text(), str(args.input))
-        if args.effects:
-            result = "\n\n".join(compiler.records) + "\n"
+        code = Compiler().compile(args.input.read_text(), str(args.input))
+        result = rust(code, Isa(args.isa.read_text()))
         if args.output:
             args.output.write_text(result)
         else:

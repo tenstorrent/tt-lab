@@ -137,7 +137,7 @@ def main():
         values = [rng.choice((-float('inf'), -1.0, -0.0, 0.0, 1.0, float('inf'))) for _ in range(128)]
         check(values, 8)
         check32(values[:32], values[32:])
-    # The costs docs/router-top4.md states: 36 and 8 core SFPU cycles, an SFPSWAP counting two.
+    # The networks' costs: 36 and 8 core SFPU cycles, an SFPSWAP counting two.
     assert top4_lists(list(range(128))).ops == {'SFPSWAP': 16, 'SFPTRANSP': 4}
     assert top4_32(list(range(32)))[0].ops == {'SFPSWAP': 3, 'SFPTRANSP': 2}
     prune_check()

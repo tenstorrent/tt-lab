@@ -706,16 +706,8 @@ class Server {
         }
         if (path == "/v1/messages/count_tokens") {
             try {
-                HarmonyConversation conversation;
-                Job job;
-                JsonValue body = parse_json(request.body, "request");
-                if (!body.find("max_tokens")) { // count_tokens requests have none.
-                    JsonValue one;
-                    one.kind = JsonValue::Kind::number;
-                    one.number = 1;
-                    body.members.emplace_back("max_tokens", one);
-                }
-                parse_messages_request(body, conversation, job, 0);
+                HarmonyConversation conversation = harmony_from_messages_request(parse_json(request.body, "request"));
+                conversation.date = utc_date();
                 respond(connection, 200,
                         "{\"input_tokens\":" + std::to_string(harmony_render_tokens(tokenizer_, conversation).size()) +
                             "}",

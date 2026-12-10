@@ -30,6 +30,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -66,7 +67,7 @@ constexpr uint32_t bar4_first_tlb = 202;
 constexpr uint32_t l1_scratch_window = 2u * TtMeshConfig::tiles_per_chip;
 constexpr uint32_t l1_scratch_base = 0x1000u;
 // Each shard has a group of helper tiles on the same row in the next usable columns (helper h's shard index
-// (1 + h) * TT_MAX_GLOBAL_SHARDS + the shard's; brisc.cpp gives them work: helper 0, the partner, is also the decode
+// (1 + h) * TT_MAX_GLOBAL_SHARDS + the shard's; the firmware gives them work: helper 0, the partner, is also the decode
 // attention helper at 32 tiles), started and stopped with the shards, each with two BAR0 windows (L1 and registers)
 // past the idle tiles', outside the peer mappings (peer_bar_bytes).
 constexpr uint32_t partner_window = l1_scratch_window + 2u;
@@ -939,14 +940,13 @@ DramRegion alloc_dram_region_in_channel(DramCursor &cursor, uint32_t channel, ui
     uint64_t offset = align_u64(cursor.offset[channel], alignment);
 
     if (size > bh_dram_channel_usable_bytes) {
-        throw std::runtime_error("requested simulator DRAM allocation is larger than one channel");
+        throw std::runtime_error("requested DRAM allocation is larger than one channel");
     }
     if (offset > bh_dram_channel_usable_bytes || size > bh_dram_channel_usable_bytes - offset) {
         const uint64_t available = offset < bh_dram_channel_usable_bytes ? bh_dram_channel_usable_bytes - offset : 0;
 
-        throw std::runtime_error("simulator DRAM allocation of " + std::to_string(size >> 20) +
-                                 " MiB does not fit in channel " + std::to_string(channel) + " (" +
-                                 std::to_string(available >> 20) + " MiB free)");
+        throw std::runtime_error("DRAM allocation of " + std::to_string(size >> 20) + " MiB does not fit in channel " +
+                                 std::to_string(channel) + " (" + std::to_string(available >> 20) + " MiB free)");
     }
 
     DramRegion region;
@@ -966,7 +966,7 @@ DramRegion alloc_dram_region(DramCursor &cursor, uint64_t size, uint64_t alignme
     size_t chosen = end;
 
     if (size > bh_dram_channel_usable_bytes) {
-        throw std::runtime_error("requested simulator DRAM allocation is larger than one channel");
+        throw std::runtime_error("requested DRAM allocation is larger than one channel");
     }
     for (size_t channel = first; channel < end; ++channel) {
         const uint64_t offset = align_u64(cursor.offset[channel], alignment);
@@ -1876,19 +1876,6 @@ double seconds_since(std::chrono::steady_clock::time_point begin, std::chrono::s
     return std::chrono::duration<double>(end - begin).count();
 }
 
-void print_generation_stats(size_t prompt_count, double prefill_seconds, size_t decoded_tokens,
-                            size_t decode_evaluations, double decode_seconds) {
-    std::fprintf(stderr, "prefill: %zu tokens, %.3f s, %.3f t/s\n", prompt_count, prefill_seconds,
-                 double(prompt_count) / prefill_seconds);
-    std::fprintf(stderr, "generated: %zu tokens\n", decoded_tokens);
-    if (decode_evaluations > 0) {
-        std::fprintf(stderr, "decode: %zu evals, %.3f s, %.3f t/s\n", decode_evaluations, decode_seconds,
-                     double(decode_evaluations) / decode_seconds);
-    } else {
-        std::fprintf(stderr, "decode: 0 evals, 0.000 s, n/a t/s\n");
-    }
-}
-
 // A checkpoint record's values widened to F32.
 const CpuTensor &require_f32_tensor(const DeviceWeights &file, const char *name,
                                     std::initializer_list<uint64_t> shape) {
@@ -2182,7 +2169,7 @@ void issue_brisc_command(TtSimApi &api, TtMeshConfig mesh, size_t max_iterations
         if ((result & 0xFFF00000u) == 0xBAD00000u) {
             break;
         }
-        // A shard that refused (an exchange that doesn't match its own: brisc.cpp, exchange_finish) stops there.
+        // A shard that refused (an exchange that doesn't match its own: mesh.rs, exchange_finish) stops there.
         bool refused = false;
         for (size_t shard = 1; i % 1024u == 1023u && shard < mesh.shard_count && !refused; ++shard) {
             refused = (read_u32(api, tile_l1_addr(shard, TT_L1_SENTINEL_ADDR)) & 0xFFF00000u) == 0xBAD00000u;
@@ -2322,25 +2309,6 @@ void proxy_bf16_matvec(const WeightTensor &weight, const WeightTensor *bias, con
     }
 }
 
-void proxy_bfp8_matvec_2880(const WeightTensor &weight, const WeightTensor &bias, const float *input, size_t expert,
-                            uint32_t *b_values, float *output) {
-    constexpr size_t block_bytes = TT_BFP8_STRIP_BYTES;
-    const uint8_t *strips = expert_strips(weight, expert);
-    uint16_t block_output[TT_MVMUL_TILE_DIM];
-
-    make_proxy_b_values(input, TT_MVMUL_K_TILES, b_values);
-    for (size_t row_base = 0; row_base < TT_GPT_OSS_DIM; row_base += TT_MVMUL_TILE_DIM) {
-        const uint8_t *block = strips + (row_base / TT_MVMUL_TILE_DIM) * block_bytes;
-
-        proxy_tensix_matvec_block_bfp8_strip(block, b_values, block_output);
-        for (size_t i = 0; i < TT_MVMUL_TILE_DIM; ++i) {
-            const uint16_t bias_value = bf16_linear_bits(bias, expert * TT_GPT_OSS_DIM + row_base + i);
-
-            output[row_base + i] = bf16_to_fp32(pack_l1_acc_bf16_proxy(bias_value, block_output[i]));
-        }
-    }
-}
-
 void proxy_bfp8_matvec_bf16_2880(const WeightTensor &weight, const WeightTensor &bias, const float *input,
                                  size_t expert, uint32_t *b_values, uint16_t *output) {
     constexpr size_t block_bytes = TT_BFP8_STRIP_BYTES;
@@ -2357,6 +2325,16 @@ void proxy_bfp8_matvec_bf16_2880(const WeightTensor &weight, const WeightTensor 
 
             output[row_base + i] = pack_l1_acc_bf16_proxy(bias_value, block_output[i]);
         }
+    }
+}
+
+// proxy_bfp8_matvec_bf16_2880 with its outputs widened to FP32.
+void proxy_bfp8_matvec_2880(const WeightTensor &weight, const WeightTensor &bias, const float *input, size_t expert,
+                            uint32_t *b_values, float *output) {
+    std::array<uint16_t, TT_GPT_OSS_DIM> bits;
+    proxy_bfp8_matvec_bf16_2880(weight, bias, input, expert, b_values, bits.data());
+    for (size_t i = 0; i < TT_GPT_OSS_DIM; ++i) {
+        output[i] = bf16_to_fp32(bits[i]);
     }
 }
 
@@ -2381,7 +2359,7 @@ void proxy_swiglu(const float *gate, const float *up, float *output) {
 
 void put_dram_ref(uint32_t *desc, size_t ref_index, uint32_t channel, uint64_t offset, size_t shard) {
     if (offset > UINT32_MAX) {
-        throw std::runtime_error("simulator DRAM reference offset does not fit in firmware mailbox");
+        throw std::runtime_error("DRAM reference offset does not fit in firmware mailbox");
     }
     desc[ref_index * 2] = dram_coord(channel, shard);
     desc[ref_index * 2 + 1] = uint32_t(offset);
@@ -2389,7 +2367,7 @@ void put_dram_ref(uint32_t *desc, size_t ref_index, uint32_t channel, uint64_t o
 
 void put_tensor_ref(uint32_t *desc, size_t ref_index, const WeightTensor &tensor, size_t shard) {
     if (!tensor.dram_loaded) {
-        throw std::runtime_error("weight tensor is not loaded in simulator DRAM: " + tensor.name);
+        throw std::runtime_error("weight tensor is not loaded in device DRAM: " + tensor.name);
     }
     if (tensor.l1_coord[shard / TtMeshConfig::tiles_per_chip]) {
         desc[ref_index * 2] = tensor.l1_coord[shard / TtMeshConfig::tiles_per_chip];
@@ -2490,6 +2468,10 @@ struct SimModelState {
     size_t attention_pieces = 1;
     // Decode tokens at 32 tiles split each quarter with the shard's helper (prefill commands don't).
     bool attention_halves = false;
+    // Prefill commands may split each quarter's positions into spans over the shard's group of tiles
+    // (proxy_attention): the group's tiles (0: no spans) and the count of the token's batch's last token.
+    size_t attention_tiles = 0;
+    size_t attention_split_count = 0;
     std::array<uint64_t, TtMeshConfig::max_chips> logits_noc_address = {};
     std::array<uint64_t, TtMeshConfig::max_chips> embedding_noc_address = {};
     std::vector<std::byte> embedding_storage;
@@ -2514,7 +2496,8 @@ uint64_t pin_host_buffer(size_t chip, void *buffer, uint64_t bytes) {
     return pin.out.physical_address;
 }
 
-void enable_host_dma(SimModelState &state, TtMeshConfig mesh, bool is_silicon) {
+void enable_host_dma(SimModelState &state, TtMeshConfig mesh) {
+    const bool is_silicon = current_runtime->backend == TtFirmwareBackend::silicon;
     const uint64_t logits_bytes = align_u64(TT_GPT_OSS_VOCAB * sizeof(float), 4096);
     std::byte *embedding = nullptr;
     const uint64_t embedding_bytes = align_u64(state.embeddings->size, 4096);
@@ -2634,16 +2617,35 @@ double silicon_command_seconds(size_t count, size_t position) {
     return 2.0 + double(count) * (0.006 + 6e-7 * double(position + count));
 }
 
+std::chrono::steady_clock::time_point profile_time() {
+    return profiling_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+}
+
+// Runs the command the shards' L1 words describe, count rows from position on through layer_count layers, timed into
+// profile from stage_begin (when the host started writing them).
+void run_device_command(TtSimApi &api, TtMeshConfig mesh, HostProfile &profile,
+                        std::chrono::steady_clock::time_point stage_begin, size_t count, size_t position,
+                        size_t layer_count) {
+    const auto command_begin = profile_time();
+    const bool silicon = current_runtime->backend == TtFirmwareBackend::silicon;
+    issue_brisc_command(api, mesh, size_t(400000000u) * (layer_count * count + 1u),
+                        silicon ? silicon_command_seconds(count, position) : 0.0);
+    const auto command_end = profile_time();
+    if (profiling_enabled) {
+        profile.stage += seconds_since(stage_begin, command_begin);
+        profile.command += seconds_since(command_begin, command_end);
+        profile.tokens += count;
+        add_device_profile(api, profile);
+    }
+}
+
 // A prompt token (prefill) counts in the prefill profile.
 void device_token(TtSimApi &api, TtMeshConfig mesh, SimModelState &state, int32_t token, size_t position,
-                  size_t layer_count, bool compute_logits, bool is_silicon, bool prefill = false) {
-    const auto profile_time = [] {
-        return profiling_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    };
+                  size_t layer_count, bool compute_logits, bool prefill = false) {
     const auto stage_begin = profile_time();
 
     if (layer_count > TT_GPT_OSS_MAX_LAYERS || layer_count > state.layers.size()) {
-        throw std::runtime_error("simulator layer count is too large");
+        throw std::runtime_error("layer count is too large");
     }
     // Flags, token and position are adjacent words: one write a shard (on silicon each write call costs ~0.1 us).
     static_assert(TT_L1_TOKEN_INDEX_ADDR == TT_L1_TOKEN_FLAGS_ADDR + 4 &&
@@ -2653,30 +2655,18 @@ void device_token(TtSimApi &api, TtMeshConfig mesh, SimModelState &state, int32_
     for (size_t shard = 0; shard < mesh.shard_count; ++shard) {
         api.pci_mem_wr_bytes(tile_l1_addr(shard, TT_L1_TOKEN_FLAGS_ADDR), words, sizeof(words));
     }
-    const auto command_begin = profile_time();
-    issue_brisc_command(api, mesh, 400000000u * (uint32_t(layer_count) + 1u),
-                        is_silicon ? silicon_command_seconds(1, position) : 0.0);
-    const auto command_end = profile_time();
-    if (profiling_enabled) {
-        HostProfile &profile = prefill ? state.prefill_profile : state.profile;
-        profile.stage += seconds_since(stage_begin, command_begin);
-        profile.command += seconds_since(command_begin, command_end);
-        ++profile.tokens;
-        add_device_profile(api, profile);
-    }
+    run_device_command(api, mesh, prefill ? state.prefill_profile : state.profile, stage_begin, 1, position,
+                       layer_count);
 }
 
 // Prompt tokens from `position` on in one command, layer by layer; logits for the last one if asked.
 void device_prefill(TtSimApi &api, TtMeshConfig mesh, SimModelState &state, const int32_t *tokens, size_t count,
-                    size_t position, size_t layer_count, bool compute_logits, bool is_silicon) {
-    const auto profile_time = [] {
-        return profiling_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    };
+                    size_t position, size_t layer_count, bool compute_logits) {
     const auto stage_begin = profile_time();
     std::array<uint32_t, TT_PREFILL_MAX_TOKENS> token_words = {};
 
     if (layer_count > TT_GPT_OSS_MAX_LAYERS || layer_count > state.layers.size()) {
-        throw std::runtime_error("simulator layer count is too large");
+        throw std::runtime_error("layer count is too large");
     }
     if (count == 0 || count > TT_PREFILL_MAX_TOKENS) {
         throw std::runtime_error("prefill command token count out of range");
@@ -2692,25 +2682,15 @@ void device_prefill(TtSimApi &api, TtMeshConfig mesh, SimModelState &state, cons
         write_u32(api, tile_l1_addr(shard, TT_L1_TOKEN_FLAGS_ADDR), compute_logits ? TT_TOKEN_FLAG_LOGITS : 0u);
         write_u32(api, tile_l1_addr(shard, TT_L1_COMMAND_ADDR), TT_COMMAND_PREFILL);
     }
-    const auto command_begin = profile_time();
-    issue_brisc_command(api, mesh, size_t(400000000u) * (layer_count * count + 1u),
-                        is_silicon ? silicon_command_seconds(count, position) : 0.0);
-    const auto command_end = profile_time();
+    run_device_command(api, mesh, state.prefill_profile, stage_begin, count, position, layer_count);
     for (size_t shard = 0; shard < mesh.shard_count; ++shard) {
         write_u32(api, tile_l1_addr(shard, TT_L1_COMMAND_ADDR), TT_COMMAND_TOKEN);
-    }
-    if (profiling_enabled) {
-        HostProfile &profile = state.prefill_profile;
-        profile.stage += seconds_since(stage_begin, command_begin);
-        profile.command += seconds_since(command_begin, command_end);
-        profile.tokens += count;
-        add_device_profile(api, profile);
     }
 }
 
 // The next token from the device's FP32 logits, the one first_argmax picks; timed into profile.
 int32_t device_argmax(SimModelState &state, HostProfile &profile) {
-    const auto begin = profiling_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto begin = profile_time();
     const int32_t token = int32_t(first_argmax(state.device_logits, TT_GPT_OSS_VOCAB));
     if (profiling_enabled) {
         profile.argmax += seconds_since(begin, std::chrono::steady_clock::now());
@@ -2906,8 +2886,14 @@ size_t proxy_attention_first_half_rows(size_t rows) {
 // With `halves` (a decode token at 32 tiles, whose shards have helpers) each quarter of more than 8 runs is two parts,
 // its first ceil(runs / 2) runs and the rest (proxy_attention_first_half_rows), each with its own online softmax (only
 // part 0's denominator has the sink's term), combined over the used parts in part order as above.
+// With `group_tiles` (a prefill command's token, a shard's group of tiles; split_count the count of its batch's last
+// token) a quarter (the whole cache on one chip) whose last-token rows hold enough runs (attention_spans) is that many
+// parts of whole runs (attention_span_first), each with its own online softmax (only part 0's denominator has the
+// sink's term). On one chip the spans holding any rows combine as the quarters do above. Across chips a quarter's spans
+// holding any rows, when there are more than one, combine the same way but without normalizing (the maximum,
+// denominator and FP32 output are the quarter's), and the quarters then combine as above.
 void proxy_attention(const SimLayer &layer, size_t layer_index, size_t position, const float *query, float *scores,
-                     float *output, size_t pieces, bool halves) {
+                     float *output, size_t pieces, bool halves, size_t group_tiles, size_t split_count) {
     constexpr size_t group = TT_GPT_OSS_QUERY_HEADS / TT_GPT_OSS_KV_HEADS;
     constexpr size_t block_tokens = TT_ATTENTION_BLOCK_TOKENS;
     constexpr size_t tiles = TT_GPT_OSS_HEAD_SIZE / TT_MVMUL_TILE_DIM;
@@ -2919,14 +2905,52 @@ void proxy_attention(const SimLayer &layer, size_t layer_index, size_t position,
     attention_window(layer_index, position, &first, &count);
     const size_t quarters = layer_index % 2 == 0 ? 1 : pieces;
     const size_t half_shift = quarters > 1 && halves ? 1 : 0;
-    const size_t parts = quarters << half_shift;
+    // Each quarter's parts (part quarter x TT_ATTENTION_SPANS_MAX + k): its spans, its halves, or itself.
+    constexpr size_t per_quarter = TT_ATTENTION_SPANS_MAX;
+    static_assert(TT_ATTENTION_SPANS_MAX >= 2);
+    size_t quarter_spans[TT_KV_MAX_PIECES];
+    for (size_t quarter = 0; quarter < quarters; ++quarter) {
+        const uint32_t split_rows = uint32_t(proxy_attention_quarter_rows(split_count, quarter, quarters));
+        quarter_spans[quarter] = layer_index % 2 != 0 && group_tiles
+                                     ? tt_attention_spans(split_rows, uint32_t(group_tiles))
+                                     : size_t(1) << half_shift;
+    }
+    const size_t parts = quarters * per_quarter;
     for (size_t kv_head = 0; kv_head < TT_GPT_OSS_KV_HEADS; ++kv_head) {
         const size_t head_base = kv_head * group;
         uint32_t query_src[group][TT_GPT_OSS_HEAD_SIZE];
-        float quarter_maximum[2 * TT_KV_MAX_PIECES][group];
-        float quarter_denominator[2 * TT_KV_MAX_PIECES][group];
-        alignas(64) uint32_t quarter_dst[2 * TT_KV_MAX_PIECES][group][TT_GPT_OSS_HEAD_SIZE] = {};
-        size_t part_rows[2 * TT_KV_MAX_PIECES];
+        constexpr size_t max_parts = TT_KV_MAX_PIECES * TT_ATTENTION_SPANS_MAX;
+        float quarter_maximum[max_parts][group];
+        float quarter_denominator[max_parts][group];
+        alignas(64) uint32_t quarter_dst[max_parts][group][TT_GPT_OSS_HEAD_SIZE] = {};
+        size_t part_rows[max_parts];
+        // Head `head` of `used` parts combined in part order into the first, unnormalized (attention_combine_slots):
+        // the maximum, each part's correction, the fused denominator, the output by FP32 L1 accumulation.
+        auto combine = [&](const size_t *part, size_t used, size_t head) {
+            float m = -std::numeric_limits<float>::max();
+            float correction[max_parts];
+            float d = 0.0f;
+
+            for (size_t k = 0; k < used; ++k) {
+                m = brisc_max_value(m, quarter_maximum[part[k]][head]);
+            }
+            for (size_t k = 0; k < used; ++k) {
+                correction[k] = attention_exp_approx(quarter_maximum[part[k]][head] - m);
+                d = brisc_fma_value(quarter_denominator[part[k]][head], correction[k], d);
+            }
+            for (size_t dim = 0; dim < TT_GPT_OSS_HEAD_SIZE; ++dim) {
+                uint32_t sum = std::bit_cast<uint32_t>(
+                    sfpu_mul_value(std::bit_cast<float>(quarter_dst[part[0]][head][dim]), correction[0]));
+                for (size_t k = 1; k < used; ++k) {
+                    sum = pack_l1_acc_fp32_proxy(
+                        sum, std::bit_cast<uint32_t>(
+                                 sfpu_mul_value(std::bit_cast<float>(quarter_dst[part[k]][head][dim]), correction[k])));
+                }
+                quarter_dst[part[0]][head][dim] = sum;
+            }
+            quarter_maximum[part[0]][head] = m;
+            quarter_denominator[part[0]][head] = d;
+        };
 
         for (size_t local_head = 0; local_head < group; ++local_head) {
             for (size_t dim = 0; dim < TT_GPT_OSS_HEAD_SIZE; ++dim) {
@@ -2935,14 +2959,31 @@ void proxy_attention(const SimLayer &layer, size_t layer_index, size_t position,
             }
         }
         for (size_t part = 0; part < parts; ++part) {
-            const size_t quarter = part >> half_shift;
+            const size_t quarter = part / per_quarter;
+            const size_t sub = part % per_quarter;
+            const size_t spans = quarter_spans[quarter];
+            if (sub >= spans) {
+                part_rows[part] = 0;
+                continue;
+            }
             float *maximum = quarter_maximum[part];
             float *denominator = quarter_denominator[part];
             auto &head_dst = quarter_dst[part];
             const size_t quarter_rows = proxy_attention_quarter_rows(count, quarter, quarters);
-            const size_t first_half = half_shift ? proxy_attention_first_half_rows(quarter_rows) : quarter_rows;
-            const size_t skip = part & half_shift ? first_half : 0;
-            const size_t rows = (part & half_shift ? quarter_rows : first_half) - skip;
+            size_t skip = 0;
+            size_t rows = quarter_rows;
+            if (spans > 1 && !half_shift) {
+                const size_t split_rows = proxy_attention_quarter_rows(split_count, quarter, quarters);
+                const size_t span_first = tt_attention_span_first(uint32_t(split_rows), uint32_t(sub), uint32_t(spans));
+                const size_t span_end =
+                    tt_attention_span_first(uint32_t(split_rows), uint32_t(sub + 1), uint32_t(spans));
+                skip = span_first;
+                rows = quarter_rows > span_first ? std::min(quarter_rows, span_end) - span_first : 0;
+            } else if (half_shift) {
+                const size_t first_half = proxy_attention_first_half_rows(quarter_rows);
+                skip = sub ? first_half : 0;
+                rows = (sub ? quarter_rows : first_half) - skip;
+            }
             // The quarter's row r is cache row (r / run * quarters + quarter) * run + r % run; the part's row r is the
             // quarter's skip + r.
             auto cache_row = [&](size_t row) {
@@ -3055,43 +3096,44 @@ void proxy_attention(const SimLayer &layer, size_t layer_index, size_t position,
                 }
             }
         }
+        // The parts the last combine takes, in part order: with spans across chips each quarter's (its spans
+        // combined first where more than one holds rows), otherwise every part holding rows.
+        const bool spanned = !half_shift && quarter_spans[0] > 1;
+        size_t final_part[max_parts];
+        size_t final_used = 0;
+        for (size_t quarter = 0; quarter < quarters; ++quarter) {
+            const size_t base = quarter * per_quarter;
+            if (!half_shift && quarters > 1) {
+                size_t span_part[TT_ATTENTION_SPANS_MAX];
+                size_t used = 1;
+                for (size_t sub = 0; sub < quarter_spans[quarter]; ++sub) {
+                    span_part[sub] = base + sub;
+                    used = part_rows[base + sub] ? sub + 1 : used;
+                }
+                for (size_t local_head = 0; used > 1 && local_head < group; ++local_head) {
+                    combine(span_part, used, local_head);
+                }
+                if (part_rows[base]) {
+                    final_part[final_used++] = base;
+                }
+                continue;
+            }
+            for (size_t sub = 0; sub < quarter_spans[quarter]; ++sub) {
+                if (part_rows[base + sub]) {
+                    final_part[final_used++] = base + sub;
+                }
+            }
+        }
         for (size_t local_head = 0; local_head < group; ++local_head) {
             const size_t query_base = (head_base + local_head) * TT_GPT_OSS_HEAD_SIZE;
             float head_output[TT_GPT_OSS_HEAD_SIZE];
-            float denominator = quarter_denominator[0][local_head];
 
+            if (quarters > 1 || spanned) {
+                combine(final_part, final_used, local_head); // into part 0, which always holds rows
+            }
+            const float denominator = quarter_denominator[0][local_head];
             for (size_t dim = 0; dim < TT_GPT_OSS_HEAD_SIZE; ++dim) {
                 head_output[dim] = std::bit_cast<float>(quarter_dst[0][local_head][dim]);
-            }
-            if (quarters > 1) {
-                float maximum = -std::numeric_limits<float>::max();
-                float correction[2 * TT_KV_MAX_PIECES];
-
-                denominator = 0.0f;
-                for (size_t part = 0; part < parts; ++part) {
-                    if (part_rows[part]) {
-                        maximum = brisc_max_value(maximum, quarter_maximum[part][local_head]);
-                    }
-                }
-                for (size_t part = 0; part < parts; ++part) {
-                    if (part_rows[part]) {
-                        correction[part] = attention_exp_approx(quarter_maximum[part][local_head] - maximum);
-                        denominator =
-                            brisc_fma_value(quarter_denominator[part][local_head], correction[part], denominator);
-                    }
-                }
-                for (size_t dim = 0; dim < TT_GPT_OSS_HEAD_SIZE; ++dim) {
-                    uint32_t sum = std::bit_cast<uint32_t>(sfpu_mul_value(head_output[dim], correction[0]));
-
-                    for (size_t part = 1; part < parts; ++part) {
-                        if (part_rows[part]) {
-                            sum = pack_l1_acc_fp32_proxy(
-                                sum, std::bit_cast<uint32_t>(sfpu_mul_value(
-                                         std::bit_cast<float>(quarter_dst[part][local_head][dim]), correction[part])));
-                        }
-                    }
-                    head_output[dim] = std::bit_cast<float>(sum);
-                }
             }
             const float reciprocal = attention_recip_approx(denominator);
 
@@ -3209,9 +3251,10 @@ void init_sim_state(const DeviceWeights &weights, size_t token_count, SimModelSt
     constexpr float rope_beta_slow = 1.0f;
 
     state.embeddings =
-        &require_tensor(weights, "token_embd.weight", weight_format_bf16_linear, {TT_GPT_OSS_DIM, 201088});
+        &require_tensor(weights, "token_embd.weight", weight_format_bf16_linear, {TT_GPT_OSS_DIM, TT_GPT_OSS_VOCAB});
     state.output_norm = &require_tensor(weights, "output_norm.weight", weight_format_bf16_linear, {TT_GPT_OSS_DIM});
-    state.output = &require_tensor(weights, "output.weight", weight_format_bf16_tensix, {TT_GPT_OSS_DIM, 201088});
+    state.output =
+        &require_tensor(weights, "output.weight", weight_format_bf16_tensix, {TT_GPT_OSS_DIM, TT_GPT_OSS_VOCAB});
 
     const float corr = float(TT_GPT_OSS_HEAD_SIZE) *
                        std::log(float(rope_original_context) / (rope_beta_fast * 2.0f * std::numbers::pi_v<float>)) /
@@ -3378,7 +3421,7 @@ void fill_layer_descriptor(uint32_t *desc, const SimLayer &layer, size_t shard) 
         put_region_ref(desc, TT_LAYER_REF_ATTENTION_CACHE + piece, layer.kv_cache_dram[group_first + piece], shard);
     }
     if (layer.kv_cache_value_offset > UINT32_MAX) {
-        throw std::runtime_error("simulator KV cache piece does not fit in firmware mailbox");
+        throw std::runtime_error("KV cache piece does not fit in firmware mailbox");
     }
     desc[TT_LAYER_WORD_CACHE_VALUE_OFFSET] = uint32_t(layer.kv_cache_value_offset);
     desc[TT_LAYER_WORD_CACHE_PIECES] = layer.kv_cache_pieces;
@@ -3653,6 +3696,21 @@ size_t fork_prompts(size_t count, size_t jobs) {
     _exit(failed ? 1 : 0);
 }
 
+// The device ready to generate over capacity positions through layer_count layers: the KV cache and tables in DRAM,
+// the firmware started.
+void start_generation(TtSimApi &api, DeviceWeights &weights, DramCursor &dram_cursor, SimModelState &state,
+                      size_t capacity, TtMeshConfig mesh, size_t layer_count) {
+    init_sim_state(weights, capacity, state, false);
+    allocate_sim_kv_cache(dram_cursor, state, capacity, layer_count, mesh);
+    preload_rope_tables(api, dram_cursor, state, mesh);
+    allocate_prefill_staging(dram_cursor, state, mesh);
+    write_layer_descriptors_to_l1(api, mesh, state, layer_count);
+    report_dram_usage(dram_cursor);
+    enable_host_dma(state, mesh);
+    write_token_config(api, mesh, state, layer_count);
+    start_brisc_firmware(api, mesh, uint32_t(weights.expert_count()));
+}
+
 void run_firmware_proxy_check(TtFirmwareBackend backend, const char *sim_path, const TtModelFiles &model,
                               const std::vector<TtPrompt> &prompts, size_t layer_limit, TtMeshConfig mesh,
                               size_t prefill_chunk, size_t jobs) {
@@ -3684,28 +3742,19 @@ void run_firmware_proxy_check(TtFirmwareBackend backend, const char *sim_path, c
         const size_t generation_limit = prompt.generation_limit;
         const size_t token_capacity = prompt_count + generation_limit;
         SimModelState state;
-        init_sim_state(weights, token_capacity, state, false);
+        start_generation(runtime.api, weights, dram_cursor, state, token_capacity, mesh, layer_limit);
         SimModelState proxy_state;
         init_sim_state(weights, token_capacity, proxy_state);
         proxy_state.norm_shards = mesh.chip_count() > 1 ? 1 : mesh.local_shard_count();
         proxy_state.attention_pieces = std::max(size_t(1), mesh.shard_count / TT_GPT_OSS_KV_HEADS);
-        allocate_sim_kv_cache(dram_cursor, state, token_capacity, layer_limit, mesh);
-        preload_rope_tables(runtime.api, dram_cursor, state, mesh);
-        allocate_prefill_staging(dram_cursor, state, mesh);
-        write_layer_descriptors_to_l1(runtime.api, mesh, state, layer_limit);
-        report_dram_usage(dram_cursor);
-        enable_host_dma(state, mesh, backend == TtFirmwareBackend::silicon);
-        write_token_config(runtime.api, mesh, state, layer_limit);
 
         double total_command_seconds = 0.0;
         double total_proxy_logits_seconds = 0.0;
         double total_kv_seconds = 0.0;
         int32_t current_token = 0;
-        const bool is_silicon = backend == TtFirmwareBackend::silicon;
-        const char *label = is_silicon ? "silicon" : "sim";
+        const char *label = backend == TtFirmwareBackend::silicon ? "silicon" : "sim";
         size_t checked = 0;
 
-        start_brisc_firmware(runtime.api, mesh, uint32_t(weights.expert_count()));
         // The prompt in prefill commands of prefill_chunk tokens (1: token commands), as inference issues them: each
         // command's KV cache rows are checked, and only the last computes logits, which are checked; then the checked
         // decode below continues from there, checking each token's KV cache rows and logits.
@@ -3714,15 +3763,17 @@ void run_firmware_proxy_check(TtFirmwareBackend backend, const char *sim_path, c
             const bool last = first + count == prompt_count;
             const auto command_begin = std::chrono::steady_clock::now();
             if (prefill_chunk == 1) {
-                device_token(runtime.api, mesh, state, prompt_tokens[first], first, layer_limit, last, is_silicon,
-                             true);
+                device_token(runtime.api, mesh, state, prompt_tokens[first], first, layer_limit, last, true);
             } else {
-                device_prefill(runtime.api, mesh, state, prompt_tokens + first, count, first, layer_limit, last,
-                               is_silicon);
+                device_prefill(runtime.api, mesh, state, prompt_tokens + first, count, first, layer_limit, last);
             }
             const auto command_end = std::chrono::steady_clock::now();
             proxy_state.attention_halves = prefill_chunk == 1 && mesh_has_partners(mesh);
+            // A prefill command's batches of TT_MVMUL_ROWS_MAX tokens split their positions over each shard's group.
+            proxy_state.attention_tiles = prefill_chunk == 1 ? 0 : 1 + helper_count();
             for (size_t i = 0; i < count; ++i) {
+                proxy_state.attention_split_count =
+                    first + std::min(count, (i / TT_MVMUL_ROWS_MAX + 1) * TT_MVMUL_ROWS_MAX);
                 proxy_forward_token(proxy_state, prompt_tokens[first + i], first + i, layer_limit);
             }
             const auto kv_begin = std::chrono::steady_clock::now();
@@ -3747,13 +3798,14 @@ void run_firmware_proxy_check(TtFirmwareBackend backend, const char *sim_path, c
             const size_t position = prompt_count + i;
             const auto command_begin = std::chrono::steady_clock::now();
 
-            device_token(runtime.api, mesh, state, current_token, position, layer_limit, true, is_silicon);
+            device_token(runtime.api, mesh, state, current_token, position, layer_limit, true);
             const auto command_end = std::chrono::steady_clock::now();
             const double command_seconds = seconds_since(command_begin, command_end);
             std::cout << label << ' ' << layer_limit << "-layer token " << (i + 1u) << '/' << generation_limit
                       << " command " << command_seconds << " s, next token " << current_token << '\n';
 
             proxy_state.attention_halves = mesh_has_partners(mesh);
+            proxy_state.attention_tiles = 0;
             proxy_forward_token(proxy_state, current_token, position, layer_limit);
             const auto kv_begin = std::chrono::steady_clock::now();
             require_exact_kv_cache(runtime.api, mesh, state, proxy_state, position, position + 1, layer_limit);
@@ -3827,7 +3879,7 @@ void proxy_attention_layer(SimModelState &state, size_t i, size_t position) {
     std::memcpy(layer.value_cache.data() + position * gpt_oss_kv_width, state.value.data(),
                 gpt_oss_kv_width * sizeof(float));
     proxy_attention(layer, i, position, state.query.data(), state.attention_scores.data(), state.attended.data(),
-                    state.attention_pieces, state.attention_halves);
+                    state.attention_pieces, state.attention_halves, state.attention_tiles, state.attention_split_count);
     proxy_bf16_matvec_f32(*layer.attention_output_weight, layer.attention_output_bias_f32, state.attended.data(),
                           state.proxy_b_values.data(), state.projected.data());
     for (size_t j = 0; j < TT_GPT_OSS_DIM; ++j) {
@@ -3836,7 +3888,7 @@ void proxy_attention_layer(SimModelState &state, size_t i, size_t position) {
 }
 
 void proxy_forward_token(SimModelState &state, int32_t token, size_t position, size_t layer_limit) {
-    if (token < 0 || size_t(token) >= 201088) {
+    if (token < 0 || size_t(token) >= TT_GPT_OSS_VOCAB) {
         throw std::runtime_error("device proxy token is out of range");
     }
     load_token_embedding_bf16(*state.embeddings, size_t(token), state.x.data());
@@ -3992,32 +4044,17 @@ size_t resolve_prefill_chunk(size_t prefill_chunk) {
     return prefill_chunk ? prefill_chunk : TT_PREFILL_MAX_TOKENS;
 }
 
-// The device ready to generate over capacity positions: the KV cache and tables in DRAM, the firmware started.
-void start_generation(TtSimApi &api, DeviceWeights &weights, DramCursor &dram_cursor, SimModelState &state,
-                      size_t capacity, TtMeshConfig mesh, bool is_silicon) {
-    const size_t layer_count = weights.layer_count();
-    init_sim_state(weights, capacity, state, false);
-    allocate_sim_kv_cache(dram_cursor, state, capacity, layer_count, mesh);
-    preload_rope_tables(api, dram_cursor, state, mesh);
-    allocate_prefill_staging(dram_cursor, state, mesh);
-    write_layer_descriptors_to_l1(api, mesh, state, layer_count);
-    report_dram_usage(dram_cursor);
-    enable_host_dma(state, mesh, is_silicon);
-    write_token_config(api, mesh, state, layer_count);
-    start_brisc_firmware(api, mesh, uint32_t(weights.expert_count()));
-}
-
 // count tokens at positions from `position` on, in prefill commands of prefill_chunk tokens (token commands for 1);
 // the last one's logits into state.device_logits if asked.
 void prefill_tokens(TtSimApi &api, TtMeshConfig mesh, SimModelState &state, const int32_t *tokens, size_t count,
-                    size_t position, size_t layer_count, size_t prefill_chunk, bool compute_logits, bool is_silicon) {
+                    size_t position, size_t layer_count, size_t prefill_chunk, bool compute_logits) {
     for (size_t done = 0; done < count;) {
         const size_t piece = std::min(prefill_chunk, count - done);
         const bool logits = compute_logits && done + piece == count;
         if (prefill_chunk == 1) {
-            device_token(api, mesh, state, tokens[done], position + done, layer_count, logits, is_silicon, true);
+            device_token(api, mesh, state, tokens[done], position + done, layer_count, logits, true);
         } else {
-            device_prefill(api, mesh, state, tokens + done, piece, position + done, layer_count, logits, is_silicon);
+            device_prefill(api, mesh, state, tokens + done, piece, position + done, layer_count, logits);
         }
         done += piece;
     }
@@ -4025,46 +4062,20 @@ void prefill_tokens(TtSimApi &api, TtMeshConfig mesh, SimModelState &state, cons
 
 void run_firmware_generation(TtSimApi &api, DeviceWeights &weights, DramCursor &dram_cursor, const Tokenizer &tokenizer,
                              const std::string &formatted_prompt, const int32_t *prompt_tokens, size_t prompt_count,
-                             size_t generation_limit, TtMeshConfig mesh, size_t prefill_chunk, bool is_silicon) {
+                             size_t generation_limit, TtMeshConfig mesh, size_t prefill_chunk) {
     const size_t layer_count = weights.layer_count();
     SimModelState state;
-    start_generation(api, weights, dram_cursor, state, prompt_count + generation_limit, mesh, is_silicon);
-
-    const int32_t eos = weights.eos_token_id();
-    std::array<char, 8192> decoded;
-    size_t decoded_tokens = 0;
-    size_t decode_evaluations = 0;
-    double decode_seconds = 0.0;
+    start_generation(api, weights, dram_cursor, state, prompt_count + generation_limit, mesh, layer_count);
 
     const auto prefill_begin = std::chrono::steady_clock::now();
-    prefill_tokens(api, mesh, state, prompt_tokens, prompt_count, 0, layer_count, prefill_chunk, true, is_silicon);
-    const auto prefill_end = std::chrono::steady_clock::now();
-
-    int32_t current_top = device_argmax(state, state.prefill_profile);
-    std::cout << formatted_prompt << std::flush;
-    for (size_t i = 0; i < generation_limit; ++i) {
-        const int32_t next = current_top;
-        if (next == eos) {
-            break;
-        }
-        ++decoded_tokens;
-        const size_t decoded_size = tokenizer.decode_to(next, decoded.data(), decoded.size());
-        std::fwrite(decoded.data(), 1, decoded_size, stdout);
-        std::fflush(stdout);
-        if (i + 1 < generation_limit) {
-            const auto decode_begin = std::chrono::steady_clock::now();
-            device_token(api, mesh, state, next, prompt_count + i, layer_count, true, is_silicon);
-            current_top = device_argmax(state, state.profile);
-            const auto decode_end = std::chrono::steady_clock::now();
-            decode_seconds += seconds_since(decode_begin, decode_end);
-            ++decode_evaluations;
-        }
-    }
-    std::fputc('\n', stdout);
+    prefill_tokens(api, mesh, state, prompt_tokens, prompt_count, 0, layer_count, prefill_chunk, true);
+    const double prefill_seconds = seconds_since(prefill_begin, std::chrono::steady_clock::now());
+    print_generation(tokenizer, formatted_prompt, prompt_count, generation_limit, weights.eos_token_id(),
+                     prefill_seconds, device_argmax(state, state.prefill_profile), [&](int32_t token, size_t position) {
+                         device_token(api, mesh, state, token, position, layer_count, true);
+                         return device_argmax(state, state.profile);
+                     });
     stop_brisc_firmware(api, mesh);
-
-    const double prefill_seconds = seconds_since(prefill_begin, prefill_end);
-    print_generation_stats(prompt_count, prefill_seconds, decoded_tokens, decode_evaluations, decode_seconds);
     report_profile("prefill", state.prefill_profile);
     report_profile("decode", state.profile);
 }
@@ -4096,8 +4107,7 @@ void run_tt_firmware_inference(TtFirmwareBackend backend, const char *sim_path, 
 
         const TtPrompt &prompt = prompts[fork_prompts(prompts.size(), jobs)];
         run_firmware_generation(runtime.api, weights, dram_cursor, tokenizer, prompt.formatted, prompt.tokens.data(),
-                                prompt.tokens.size(), prompt.generation_limit, mesh, prefill_chunk,
-                                backend == TtFirmwareBackend::silicon);
+                                prompt.tokens.size(), prompt.generation_limit, mesh, prefill_chunk);
         close_tt_firmware_runtime(runtime);
     } catch (...) {
         abort_tt_firmware_runtime(runtime, mesh);
@@ -4114,13 +4124,13 @@ class TtServeEngine : public ServeEngine {
     TtServeEngine(TtFirmwareBackend backend, const char *sim_path, const TtModelFiles &model, TtMeshConfig mesh,
                   size_t context, size_t prefill_chunk)
         : weights_(model), mesh_(mesh), context_(context), prefill_chunk_(resolve_prefill_chunk(prefill_chunk)),
-          is_silicon_(backend == TtFirmwareBackend::silicon), dram_cursor_(mesh) {
+          dram_cursor_(mesh) {
         validate_firmware_model(weights_, mesh_);
         open_tt_firmware_runtime(runtime_, backend, sim_path, mesh_);
         try {
             write_mesh_config_to_l1(runtime_.api, mesh_);
             preload_weights_to_dram(runtime_.api, weights_, dram_cursor_, mesh_);
-            start_generation(runtime_.api, weights_, dram_cursor_, state_, context_, mesh_, is_silicon_);
+            start_generation(runtime_.api, weights_, dram_cursor_, state_, context_, mesh_, weights_.layer_count());
         } catch (...) {
             abort_tt_firmware_runtime(runtime_, mesh_);
             throw;
@@ -4150,12 +4160,12 @@ class TtServeEngine : public ServeEngine {
     const float *prefill(const int32_t *tokens, size_t count, size_t position, bool logits) override {
         check(count, position);
         prefill_tokens(runtime_.api, mesh_, state_, tokens, count, position, weights_.layer_count(), prefill_chunk_,
-                       logits, is_silicon_);
+                       logits);
         return logits ? state_.device_logits : nullptr;
     }
     const float *decode(int32_t token, size_t position) override {
         check(1, position);
-        device_token(runtime_.api, mesh_, state_, token, position, weights_.layer_count(), true, is_silicon_);
+        device_token(runtime_.api, mesh_, state_, token, position, weights_.layer_count(), true);
         return state_.device_logits;
     }
 
@@ -4170,7 +4180,6 @@ class TtServeEngine : public ServeEngine {
     TtMeshConfig mesh_;
     size_t context_;
     size_t prefill_chunk_;
-    bool is_silicon_;
     TtFirmwareRuntime runtime_;
     DramCursor dram_cursor_;
     SimModelState state_;
@@ -4270,6 +4279,39 @@ void run_device_proxy_check(const TtModelFiles &model, const int32_t *prompt_tok
     print_logit_diagnostics("device proxy", proxy_state.logits.data(), "CPU", reference_logits, TT_GPT_OSS_VOCAB);
 }
 
+void print_generation(const Tokenizer &tokenizer, const std::string &formatted_prompt, size_t prompt_count,
+                      size_t generation_limit, int32_t eos, double prefill_seconds, int32_t next,
+                      const std::function<int32_t(int32_t, size_t)> &step) {
+    std::array<char, 8192> decoded;
+    size_t decoded_tokens = 0;
+    size_t decode_evaluations = 0;
+    double decode_seconds = 0.0;
+    std::cout << formatted_prompt << std::flush;
+    for (size_t i = 0; i < generation_limit && next != eos; ++i) {
+        ++decoded_tokens;
+        const size_t decoded_size = tokenizer.decode_to(next, decoded.data(), decoded.size());
+        std::fwrite(decoded.data(), 1, decoded_size, stdout);
+        std::fflush(stdout);
+        if (i + 1 < generation_limit) {
+            const auto decode_begin = std::chrono::steady_clock::now();
+            next = step(next, prompt_count + i);
+            decode_seconds += seconds_since(decode_begin, std::chrono::steady_clock::now());
+            ++decode_evaluations;
+        }
+    }
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+    std::fprintf(stderr, "prefill: %zu tokens, %.3f s, %.3f t/s\n", prompt_count, prefill_seconds,
+                 double(prompt_count) / prefill_seconds);
+    std::fprintf(stderr, "generated: %zu tokens\n", decoded_tokens);
+    if (decode_evaluations > 0) {
+        std::fprintf(stderr, "decode: %zu evals, %.3f s, %.3f t/s\n", decode_evaluations, decode_seconds,
+                     double(decode_evaluations) / decode_seconds);
+    } else {
+        std::fprintf(stderr, "decode: 0 evals, 0.000 s, n/a t/s\n");
+    }
+}
+
 void run_device_proxy_generation(const TtModelFiles &model, const Tokenizer &tokenizer,
                                  const std::string &formatted_prompt, const int32_t *prompt_tokens, size_t prompt_count,
                                  size_t generation_limit) {
@@ -4283,42 +4325,17 @@ void run_device_proxy_generation(const TtModelFiles &model, const Tokenizer &tok
     SimModelState state;
     init_sim_state(weights, token_capacity, state);
 
-    const int32_t eos = weights.eos_token_id();
-    std::array<char, 8192> decoded;
-
     const auto prefill_begin = std::chrono::steady_clock::now();
     for (size_t position = 0; position < prompt_count; ++position) {
         proxy_forward_token(state, prompt_tokens[position], position, layer_count);
     }
     proxy_finish_logits(state);
-    const auto prefill_end = std::chrono::steady_clock::now();
-    int32_t current_top = int32_t(first_argmax(state.logits.data(), state.logits.size()));
-
-    size_t decoded_tokens = 0;
-    size_t decode_evaluations = 0;
-    double decode_seconds = 0.0;
-    std::cout << formatted_prompt << std::flush;
-    for (size_t i = 0; i < generation_limit; ++i) {
-        const int32_t next = current_top;
-        if (next == eos) {
-            break;
-        }
-        ++decoded_tokens;
-        const size_t decoded_size = tokenizer.decode_to(next, decoded.data(), decoded.size());
-        std::fwrite(decoded.data(), 1, decoded_size, stdout);
-        std::fflush(stdout);
-        if (i + 1 < generation_limit) {
-            const auto decode_begin = std::chrono::steady_clock::now();
-            proxy_forward_token(state, next, prompt_count + i, layer_count);
-            proxy_finish_logits(state);
-            current_top = int32_t(first_argmax(state.logits.data(), state.logits.size()));
-            const auto decode_end = std::chrono::steady_clock::now();
-            decode_seconds += seconds_since(decode_begin, decode_end);
-            ++decode_evaluations;
-        }
-    }
-    std::fputc('\n', stdout);
-
-    const double prefill_seconds = seconds_since(prefill_begin, prefill_end);
-    print_generation_stats(prompt_count, prefill_seconds, decoded_tokens, decode_evaluations, decode_seconds);
+    const double prefill_seconds = seconds_since(prefill_begin, std::chrono::steady_clock::now());
+    const auto top = [&] { return int32_t(first_argmax(state.logits.data(), state.logits.size())); };
+    print_generation(tokenizer, formatted_prompt, prompt_count, generation_limit, weights.eos_token_id(),
+                     prefill_seconds, top(), [&](int32_t token, size_t position) {
+                         proxy_forward_token(state, token, position, layer_count);
+                         proxy_finish_logits(state);
+                         return top();
+                     });
 }

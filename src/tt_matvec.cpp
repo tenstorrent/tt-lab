@@ -106,87 +106,10 @@ struct MvmulSop {
     vec_u32 man;
 };
 
-template<uint32_t phase, uint32_t srca_format>
-MvmulSop mvmul_sop_tile(const uint8_t *tile, const uint32_t *b_values, uint32_t k_base, uint32_t row) {
-    static_assert(phase < 2);
-    static_assert(srca_format == 5 || srca_format == 6);
-    vec_u32 signs[8];
-    vec_i32 exps[8];
-    vec_u32 mans[8];
-    constexpr uint32_t zero_threshold = 0x400u;
-    constexpr uint32_t low_mask = 0x3FFFFu;
-    constexpr uint32_t exp_mask = 255u;
-    constexpr uint32_t man_mask = 0x3FFu;
-    constexpr uint32_t hidden_bit = 0x400u;
-    constexpr int32_t exp_prod_adj = -127 - (phase ? 5 : 0);
-
-    for (uint32_t i = 0; i < 8; ++i) {
-        const uint32_t k_column = k_base + i;
-        vec_u32 a;
-        if constexpr (srca_format == 6) {
-            a = bfp8_tile_k_to_srca(tile, k_column, row);
-        } else {
-            a = bf16_tile_k_to_srca(tile, k_column, row);
-        }
-        const vec_u32 b = vec_u32{} + b_values[k_column];
-        const vec_u32 zero = vec_u32((a & low_mask) < zero_threshold) | vec_u32((b & low_mask) < zero_threshold);
-        const vec_u32 exp_a = (a >> 10) & exp_mask;
-        const vec_u32 exp_b = (b >> 10) & exp_mask;
-        vec_u32 man_a = (a & man_mask) | hidden_bit;
-        vec_u32 man_b = (b & man_mask) | hidden_bit;
-        if constexpr (phase & 1) {
-            man_a = (man_a >> 1) & 31u;
-        } else {
-            man_a >>= 6;
-        }
-        man_b >>= 4;
-        signs[i] = ((a >> 18) ^ (b >> 18)) & ~zero;
-        exps[i] = vec_i32(~zero) & (vec_i32(exp_a + exp_b) + exp_prod_adj);
-        mans[i] = ~zero & (man_a * man_b);
-    }
-
-    vec_i32 exp_sop = exps[0];
-    for (uint32_t i = 1; i < 8; ++i) {
-        exp_sop = vmax(exp_sop, exps[i]);
-    }
-
-    vec_i32 man_sop = {};
-    const vec_u32 positive = vec_u32(exp_sop > 0);
-    for (uint32_t i = 0; i < 8; ++i) {
-        vec_u32 exp_diff = vec_u32(exp_sop - exps[i]);
-        exp_diff = vmin(exp_diff, vec_u32{} + 30);
-        const vec_u32 man_u = mans[i];
-        vec_u32 man = ((man_u << 1) + ((vec_u32{} + 1) << exp_diff)) >> (exp_diff + 1u);
-        const vec_i32 signed_man = (signs[i] != 0) ? -vec_i32(man) : vec_i32(man);
-        man_sop += signed_man & vec_i32(positive);
-    }
-
-    const vec_u32 negative = vec_u32(man_sop < 0);
-    MvmulSop sop = {};
-    sop.sign = negative & 1u;
-    sop.man = vec_u32((negative ? -man_sop : man_sop) << 13);
-    sop.exp = exp_sop & vec_i32(positive);
-    return sop;
-}
-
-template<uint32_t phase, uint32_t srca_format>
-[[gnu::always_inline]]
-inline void mvmul_tile_add(const uint8_t *tile, const uint32_t *b_values, uint32_t *dst_internal) {
-    for (uint32_t row = 0; row < TT_MVMUL_TILE_DIM; row += lanes) {
-        const MvmulSop sop0 = mvmul_sop_tile<phase, srca_format>(tile, b_values, 0, row);
-        const MvmulSop sop1 = mvmul_sop_tile<phase, srca_format>(tile, b_values, 8, row);
-        const vec_u32 dst_value = load_dst_values(dst_internal + row);
-        const vec_u32 result =
-            normalize_encode_fp32_acc(sop0.sign, sop0.exp, sop0.man, sop1.sign, sop1.exp, sop1.man, dst_value);
-        store_dst_values(dst_internal + row, result);
-    }
-}
-
-// One sum of eight products in one fidelity phase, a lane group at once: SrcA a[k_base + i][row + lane] (Src data)
-// against SrcB b[k_base + i]. SrcA takes its high 5-bit slice, or in odd phases the next 5 bits; SrcB its high 7-bit
-// slice, or in phases 2 and 3 its low 4 bits.
-template<uint32_t phase>
-MvmulSop mvmul_sop_rows(const uint32_t (*a)[16], const uint32_t *b, uint32_t k_base, uint32_t row) {
+// One sum of eight products in one fidelity phase, a lane group at once: SrcA load_a(k_base + i) (a K column's Src
+// data for the group's rows) against SrcB b[k_base + i]. SrcA takes its high 5-bit slice, or in odd phases the next 5
+// bits; SrcB its high 7-bit slice, or in phases 2 and 3 its low 4 bits.
+template<uint32_t phase, typename LoadA> MvmulSop mvmul_sop(LoadA load_a, const uint32_t *b, uint32_t k_base) {
     static_assert(phase < 4);
     vec_u32 signs[8];
     vec_i32 exps[8];
@@ -199,7 +122,7 @@ MvmulSop mvmul_sop_rows(const uint32_t (*a)[16], const uint32_t *b, uint32_t k_b
     constexpr int32_t exp_prod_adj = -127 - ((phase & 1) ? 5 : 0) - ((phase & 2) ? 7 : 0);
 
     for (uint32_t i = 0; i < 8; ++i) {
-        const vec_u32 av = vec_load<vec_u32>(&a[k_base + i][row]);
+        const vec_u32 av = load_a(k_base + i);
         const vec_u32 bv = vec_u32{} + b[k_base + i];
         const vec_u32 zero = vec_u32((av & low_mask) < zero_threshold) | vec_u32((bv & low_mask) < zero_threshold);
         const vec_u32 exp_a = (av >> 10) & exp_mask;
@@ -244,10 +167,31 @@ MvmulSop mvmul_sop_rows(const uint32_t (*a)[16], const uint32_t *b, uint32_t k_b
     return sop;
 }
 
+template<uint32_t phase, uint32_t srca_format>
+[[gnu::always_inline]]
+inline void mvmul_tile_add(const uint8_t *tile, const uint32_t *b_values, uint32_t *dst_internal) {
+    for (uint32_t row = 0; row < TT_MVMUL_TILE_DIM; row += lanes) {
+        const auto load_a = [&](uint32_t k_column) {
+            if constexpr (srca_format == 6) {
+                return bfp8_tile_k_to_srca(tile, k_column, row);
+            } else {
+                return bf16_tile_k_to_srca(tile, k_column, row);
+            }
+        };
+        const MvmulSop sop0 = mvmul_sop<phase>(load_a, b_values, 0);
+        const MvmulSop sop1 = mvmul_sop<phase>(load_a, b_values, 8);
+        const vec_u32 dst_value = load_dst_values(dst_internal + row);
+        const vec_u32 result =
+            normalize_encode_fp32_acc(sop0.sign, sop0.exp, sop0.man, sop1.sign, sop1.exp, sop1.man, dst_value);
+        store_dst_values(dst_internal + row, result);
+    }
+}
+
 template<uint32_t phase> void mvmul_rows_add(const uint32_t (*a)[16], const uint32_t *b, uint32_t *dst) {
     for (uint32_t row = 0; row < TT_MVMUL_TILE_DIM; row += lanes) {
-        const MvmulSop sop0 = mvmul_sop_rows<phase>(a, b, 0, row);
-        const MvmulSop sop1 = mvmul_sop_rows<phase>(a, b, 8, row);
+        const auto load_a = [&](uint32_t k) { return vec_load<vec_u32>(&a[k][row]); };
+        const MvmulSop sop0 = mvmul_sop<phase>(load_a, b, 0);
+        const MvmulSop sop1 = mvmul_sop<phase>(load_a, b, 8);
         const vec_u32 dst_value = vec_load<vec_u32>(dst + row);
         vec_store(dst + row,
                   normalize_encode_fp32_acc(sop0.sign, sop0.exp, sop0.man, sop1.sign, sop1.exp, sop1.man, dst_value));

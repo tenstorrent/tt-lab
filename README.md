@@ -1,11 +1,12 @@
 # tt-lab
 
 `tt-lab` runs OpenAI's gpt-oss-20b and gpt-oss-120b on Tenstorrent Blackhole chips, with no
-framework or compute library between the model and the hardware. One C++ program holds the whole
-stack: a host runtime, persistent BRISC firmware on every Tensix tile, a small SFPU kernel compiler,
-a bit-exact host model of the device's arithmetic (the device proxy), and a CPU reference. It is
-meant to stay small enough to read in a sitting: with the public ttsim source beside it, the whole
-path from a prompt to the chip's registers is source you can read line by line.
+framework or compute library between the model and the hardware. One program holds the whole stack:
+a C++ host runtime, persistent BRISC firmware in Rust on every Tensix tile (its SFPU code from a
+small kernel compiler at build time), a bit-exact host model of the device's arithmetic (the device
+proxy), and a CPU reference. It is meant to stay small enough to read in a sitting: with the public
+ttsim source beside it, the whole path from a prompt to the chip's registers is source you can read
+line by line.
 
 | Model | Chips | Tiles |
 |---|---|---|
@@ -19,9 +20,24 @@ inference and hardware experimentation project, not a production serving framewo
 
 ## Build
 
-Prerequisites: Python 3.12 or later (for the build only), GCC with GNU++20, GNU binutils, and
-[SFPI](https://github.com/tenstorrent/sfpi) 8.2.0, which every build needs because the firmware is
-embedded in the executable.
+Prerequisites: Python 3.12 or later (for the build only), GCC with GNU++20, and Rust 1.100.1's
+`rustc` and `rust-src` components, which every build needs because the firmware is embedded in the
+executable. Unpack Rust's official tarballs into `~/rust-1.100.1` (no installer, nothing written
+outside that directory):
+
+```sh
+cd ~
+curl -fLO https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+curl -fLO https://static.rust-lang.org/dist/2026-11-27/rust-src-1.100.1.tar.xz
+echo "e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e  rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz" | sha256sum -c
+echo "7fa2b6310c255785f6567c5745b38a7c75070703f777d0c8c53a867019b31128  rust-src-1.100.1.tar.xz" | sha256sum -c
+mkdir ~/rust-1.100.1
+tar -C ~/rust-1.100.1 --strip-components=2 -xf rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz rustc-1.100.1-x86_64-unknown-linux-gnu/rustc
+tar -C ~/rust-1.100.1 --strip-components=2 -xf rust-src-1.100.1.tar.xz rust-src-1.100.1/rust-src
+rm rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz rust-src-1.100.1.tar.xz
+```
+
+Then, from the tt-lab directory:
 
 ```sh
 ./make.py :build
@@ -29,7 +45,7 @@ embedded in the executable.
 
 The binary is `_out/tt-lab`. The default build targets x86-64-v3 (AVX2); on a host with AVX-512,
 `./make.py --env X86_64_V4=1 :build` loads the weights and runs the device proxy faster, with
-identical results. SFPI is expected at `~/sfpi-8.2.0`; `--env SFPI_PATH=DIR` overrides it.
+identical results. Rust is expected at `~/rust-1.100.1` (`--env RUST_PATH=DIR` overrides it).
 
 ## Get the weights
 
@@ -163,28 +179,28 @@ _out/tt-lab run --hf ~/models/gpt-oss-MODEL-hf --device --chips N -p PROMPT -n 1
 
 | Model | Chips | Prefill, 1K | 8K | 32K | 128K |
 |---|---:|---:|---:|---:|---:|
-| gpt-oss-20b | 1 | 1,291 | 1,191 | 884 | 433 |
-| gpt-oss-20b | 4 | 2,596 | 2,515 | 2,118 | 1,269 |
-| gpt-oss-120b | 4 | 1,469 | 1,490 | 1,283 | 705 |
+| gpt-oss-20b | 1 | 1,387 | 1,291 | 998 | 522 |
+| gpt-oss-20b | 4 | 3,015 | 2,901 | 2,455 | 1,565 |
+| gpt-oss-120b | 4 | 1,778 | 1,813 | 1,558 | 1,013 |
 
 | Model | Chips | Decode, short | at 1K | at 8K | at 32K | at 128K |
 |---|---:|---:|---:|---:|---:|---:|
-| gpt-oss-20b | 1 | 95.4 | 93.6 | 83.5 | 61.1 | 29.3 |
-| gpt-oss-20b | 4 | 296.0 | 288.0 | 274.5 | 239.5 | 137.0 |
-| gpt-oss-120b | 4 | 209.7 | 204.8 | 194.4 | 168.1 | 66.6 |
+| gpt-oss-20b | 1 | 95.6 | 93.8 | 83.5 | 61.0 | 29.2 |
+| gpt-oss-20b | 4 | 298.2 | 290.9 | 277.5 | 241.3 | 156.6 |
+| gpt-oss-120b | 4 | 210.6 | 205.7 | 195.5 | 168.7 | 107.6 |
 
 Each 1K and 8K figure is what `run` prints, the median of three runs that agree within 0.2%: wall
 clock with the host's work included, one sequence, greedy. The prompts are real text: 1,013 tokens
 of English prose and 8,169 of C++ source, the Harmony wrapper included. "Decode at 1K" and "at 8K"
 are the 127 tokens that follow those prompts; "short" is the reply to `Hi` (37 tokens for 20b, 102
-for 120b). Loading the weights, not counted above, takes about 11 s for 20b and 64 s for 120b.
+for 120b). Loading the weights, not counted above, takes about 11 s for 20b and 65 s for 120b.
 
 The 32K and 128K prompts (32,640 and 130,900 tokens: the C++ source repeated) don't fit on a
 command line, so those figures come from `serve --context 131072`, one sequence each: prefill timed
 as `run` times it, decode without the host's argmax (at 8K the two agree within 0.6%).
-On four chips at 128K this system's chips throttle as they warm, even from a cool start (the
-hottest drops from about 850 to 735 mV partway through the prompt), which lowers those figures,
-decode most; sustained runs can be slower still.
+The four-chip 128K figures are from a cool start (every chip at or below 55 C). This system's
+chips can throttle as they warm (the hottest dropping from about 850 to 735 mV), which lowers
+long runs' figures, decode most.
 
 ## Numerics
 
@@ -208,6 +224,19 @@ the prompts, with 95% intervals. Silicon returned the proxy's logits bit for bit
 
 Nothing the chip computes is taken on faith: `--check` holds it bit for bit to a host model of the
 same arithmetic and to a simulator you can read and rebuild yourself.
+
+## How the firmware is checked
+
+The BRISC firmware (`src/fw`, Rust) is checked by tools that read the source itself, not a
+hand-written model of it. rustc checks its types and borrows, and `#![deny(unsafe_code)]` keeps
+every raw memory and register access in one trusted file, `hw.rs`. Compile-time assertions check
+the L1 layout (no two buffers one stage uses overlap, none lies in the image or the control block
+the host writes), and the linker refuses an image that outgrows its space. `tools/fwcheck` replays
+the firmware's own Rust on every tile of each mapping with the host, and shows its cross-tile
+protocol (barriers, gathers, the exchange between chips, the helper tiles' tasks) free of deadlocks,
+races and stale reads across every interleaving, not just the one a test run happens to see. So the
+firmware can change quickly, by people or agents, and stay checkable. See
+[docs/tools.md](docs/tools.md).
 
 ## Tests
 

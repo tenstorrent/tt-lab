@@ -48,6 +48,15 @@ bool write_all(int fd, const void *bytes, size_t count) {
     return true;
 }
 
+// The experts' SwiGLU, gpt-oss's clamped form.
+void swiglu(const float *gate, const float *up, float *hidden, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const float x = std::min(gate[i], 7.0f);
+        const float y = std::clamp(up[i], -7.0f, 7.0f);
+        hidden[i] = (x / (1.0f + std::exp(-1.702f * x))) * (y + 1.0f);
+    }
+}
+
 } // namespace
 
 GptOssModel::GptOssModel(const HfWeights &hf, size_t token_capacity, std::string dump_directory, size_t batch_capacity)
@@ -201,18 +210,12 @@ void GptOssModel::apply_rope(float *vector, size_t heads, size_t position) const
 }
 
 void GptOssModel::store_kv(Layer &layer, size_t position, const float *key, const float *value) {
-    if (position >= token_capacity_) {
-        throw std::runtime_error("position exceeds startup token capacity");
-    }
     std::memcpy(layer.key_cache.data() + position * kv_width, key, kv_width * sizeof(float));
     std::memcpy(layer.value_cache.data() + position * kv_width, value, kv_width * sizeof(float));
 }
 
 void GptOssModel::attention_from_cache(const Layer &layer, size_t layer_index, size_t position, const float *query,
                                        float *output) {
-    if (position >= token_capacity_) {
-        throw std::runtime_error("position exceeds startup token capacity");
-    }
     const size_t first = layer_index % 2 == 0 && position + 1 > sliding_window ? position + 1 - sliding_window : 0;
     const size_t count = position + 1 - first;
     float *scores = attention_scores_.data();
@@ -245,47 +248,48 @@ void GptOssModel::attention_from_cache(const Layer &layer, size_t layer_index, s
     }
 }
 
-void GptOssModel::moe(const Layer &layer, const float *input, float *output, size_t layer_index, size_t position) {
-    matvec_add_f32(*layer.router_weight, *layer.router_bias, input, router_.data());
-    dump(position, layer_index, "router", router_.data(), expert_count_);
-
+// The router's experts_used largest logits, ties to the lower index, into experts, and their softmax into weights.
+void GptOssModel::select_experts(const float *router, size_t *experts, float *weights) {
     for (size_t i = 0; i < expert_count_; ++i) {
         expert_indices_[i] = i;
     }
     for (size_t i = 0; i < experts_used; ++i) {
         size_t best = i;
         for (size_t j = i + 1; j < expert_count_; ++j) {
-            if (router_[expert_indices_[j]] > router_[expert_indices_[best]]) {
+            if (router[expert_indices_[j]] > router[expert_indices_[best]]) {
                 best = j;
             }
         }
         const size_t tmp = expert_indices_[i];
         expert_indices_[i] = expert_indices_[best];
         expert_indices_[best] = tmp;
+        experts[i] = expert_indices_[i];
     }
     float maximum = -std::numeric_limits<float>::infinity();
     for (size_t i = 0; i < experts_used; ++i) {
-        maximum = std::max(maximum, router_[expert_indices_[i]]);
+        maximum = std::max(maximum, router[experts[i]]);
     }
     float weight_sum = 0.0f;
     for (size_t i = 0; i < experts_used; ++i) {
-        expert_weights_[i] = std::exp(router_[expert_indices_[i]] - maximum);
-        weight_sum += expert_weights_[i];
+        weights[i] = std::exp(router[experts[i]] - maximum);
+        weight_sum += weights[i];
     }
     for (size_t i = 0; i < experts_used; ++i) {
-        expert_weights_[i] /= weight_sum;
+        weights[i] /= weight_sum;
     }
+}
+
+void GptOssModel::moe(const Layer &layer, const float *input, float *output, size_t layer_index, size_t position) {
+    matvec_add_f32(*layer.router_weight, *layer.router_bias, input, router_.data());
+    dump(position, layer_index, "router", router_.data(), expert_count_);
+    select_experts(router_.data(), expert_indices_.data(), expert_weights_.data());
 
     std::fill(output, output + embedding_length, 0.0f);
     for (size_t selected = 0; selected < experts_used; ++selected) {
         const size_t expert = expert_indices_[selected];
         matvec_add_mxfp4_2880(layer.gate_weight, *layer.gate_bias, input, gate_.data(), expert);
         matvec_add_mxfp4_2880(layer.up_weight, *layer.up_bias, input, up_.data(), expert);
-        for (size_t i = 0; i < expert_hidden_length; ++i) {
-            const float x = std::min(gate_[i], 7.0f);
-            const float y = std::clamp(up_[i], -7.0f, 7.0f);
-            hidden_[i] = (x / (1.0f + std::exp(-1.702f * x))) * (y + 1.0f);
-        }
+        swiglu(gate_.data(), up_.data(), hidden_.data(), expert_hidden_length);
         matvec_add_mxfp4_2880(layer.down_weight, *layer.down_bias, hidden_.data(), down_.data(), expert);
         for (size_t i = 0; i < embedding_length; ++i) {
             output[i] += expert_weights_[selected] * down_[i];
@@ -294,43 +298,14 @@ void GptOssModel::moe(const Layer &layer, const float *input, float *output, siz
 }
 
 void GptOssModel::moe_batch(const Layer &layer, const float *input, float *output, size_t layer_index, size_t count) {
-    matmul_add_f32(*layer.router_weight, *layer.router_bias, input, count, router_sequence_.data(),
-                   gemm_workspace_.data(), matmul_input_transposed_.data());
+    matmul_add(*layer.router_weight, *layer.router_bias, input, count, router_sequence_.data(), gemm_workspace_.data(),
+               matmul_input_transposed_.data());
 
     for (size_t position = 0; position < count; ++position) {
         const float *router = router_sequence_.data() + position * expert_count_;
-        size_t *experts = expert_indices_sequence_.data() + position * experts_used;
-        float *weights = expert_weights_sequence_.data() + position * experts_used;
         dump(position, layer_index, "router", router, expert_count_);
-
-        for (size_t i = 0; i < expert_count_; ++i) {
-            expert_indices_[i] = i;
-        }
-        for (size_t i = 0; i < experts_used; ++i) {
-            size_t best = i;
-            for (size_t j = i + 1; j < expert_count_; ++j) {
-                if (router[expert_indices_[j]] > router[expert_indices_[best]]) {
-                    best = j;
-                }
-            }
-            const size_t tmp = expert_indices_[i];
-            expert_indices_[i] = expert_indices_[best];
-            expert_indices_[best] = tmp;
-            experts[i] = expert_indices_[i];
-        }
-
-        float maximum = -std::numeric_limits<float>::infinity();
-        for (size_t i = 0; i < experts_used; ++i) {
-            maximum = std::max(maximum, router[experts[i]]);
-        }
-        float weight_sum = 0.0f;
-        for (size_t i = 0; i < experts_used; ++i) {
-            weights[i] = std::exp(router[experts[i]] - maximum);
-            weight_sum += weights[i];
-        }
-        for (size_t i = 0; i < experts_used; ++i) {
-            weights[i] /= weight_sum;
-        }
+        select_experts(router, expert_indices_sequence_.data() + position * experts_used,
+                       expert_weights_sequence_.data() + position * experts_used);
     }
 
     std::fill(output, output + count * embedding_length, 0.0f);
@@ -376,15 +351,9 @@ void GptOssModel::moe_batch(const Layer &layer, const float *input, float *outpu
         }
 
         for (size_t s = 0; s < selected_count; ++s) {
-            const size_t position = selected_tokens[s];
-            float *gate = gate_sequence_.data() + position * expert_hidden_length;
-            float *up = up_sequence_.data() + position * expert_hidden_length;
-            float *hidden = hidden_sequence_.data() + position * expert_hidden_length;
-            for (size_t i = 0; i < expert_hidden_length; ++i) {
-                const float x = std::min(gate[i], 7.0f);
-                const float y = std::clamp(up[i], -7.0f, 7.0f);
-                hidden[i] = (x / (1.0f + std::exp(-1.702f * x))) * (y + 1.0f);
-            }
+            const size_t offset = selected_tokens[s] * expert_hidden_length;
+            swiglu(gate_sequence_.data() + offset, up_sequence_.data() + offset, hidden_sequence_.data() + offset,
+                   expert_hidden_length);
         }
 
         if (selected_count <= mxfp4_matvec_selected_max) {
@@ -418,9 +387,6 @@ void GptOssModel::moe_batch(const Layer &layer, const float *input, float *outpu
 const float *GptOssModel::prefill(const int32_t *tokens, size_t count) {
     if (count == 0) {
         throw std::runtime_error("prefill needs at least one token");
-    }
-    if (count > context_length) {
-        throw std::runtime_error("model context is full");
     }
     if (count > batch_capacity_) {
         throw std::runtime_error("prefill exceeds startup batch capacity");
@@ -510,9 +476,6 @@ const float *GptOssModel::prefill(const int32_t *tokens, size_t count) {
 }
 
 const float *GptOssModel::forward(int32_t token, size_t position) {
-    if (position >= context_length) {
-        throw std::runtime_error("model context is full");
-    }
     if (position >= token_capacity_) {
         throw std::runtime_error("position exceeds startup token capacity");
     }

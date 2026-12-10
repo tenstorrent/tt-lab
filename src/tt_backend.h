@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -63,6 +64,11 @@ std::unique_ptr<ServeEngine> make_tt_serve_engine(TtFirmwareBackend backend, con
 void run_tt_firmware_proxy_check(TtFirmwareBackend backend, const char *sim_path, const TtModelFiles &model,
                                  const std::vector<TtPrompt> &prompts, size_t layer_limit, TtMeshConfig mesh,
                                  size_t prefill_chunk, size_t jobs);
+// Prints the prompt, then the greedy tokens from next on until eos or generation_limit, each one after from
+// step(token, position), and the prefill and decode rates.
+void print_generation(const Tokenizer &tokenizer, const std::string &formatted_prompt, size_t prompt_count,
+                      size_t generation_limit, int32_t eos, double prefill_seconds, int32_t next,
+                      const std::function<int32_t(int32_t, size_t)> &step);
 void run_device_proxy_generation(const TtModelFiles &model, const Tokenizer &tokenizer,
                                  const std::string &formatted_prompt, const int32_t *prompt_tokens, size_t prompt_count,
                                  size_t generation_limit);

@@ -33,15 +33,15 @@ SECTIONS
         . = ALIGN(4);
         __bss_end = .;
     }
-    ASSERT(. <= 0xC000, "BRISC image (with .bss) overlaps the matvec input at TT_MVMUL_B_L1_ADDR")
+    ASSERT(. <= TT_IMAGE_END, "BRISC image (with .bss) overlaps the matvec input at TT_MVMUL_B_L1_ADDR")
     /* Code run once before the first command, loaded over the matvec input, which nothing reads or writes until then.
        The image file is zero-filled up to it. */
-    .once 0xC000 : {
+    .once TT_IMAGE_END : {
         *(.once)
     }
-    ASSERT(. <= 0xE000, "BRISC run-once code overlaps the L1 control block at TT_L1_SENTINEL_ADDR")
-    /* tools/collectives.py's values (brisc.cpp), in the ELF only: not loaded, so not in the image. */
-    .collectives 0 (INFO) : {
-        KEEP(*(.collectives))
+    ASSERT(. <= TT_ONCE_END, "BRISC run-once code overlaps the L1 control block at TT_L1_SENTINEL_ADDR")
+    /* Unwind tables: nothing here unwinds. */
+    /DISCARD/ : {
+        *(.eh_frame*)
     }
 }

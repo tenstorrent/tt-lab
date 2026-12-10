@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The firmware's entry: `_start` (brisc.ld puts it at 0) zeroes .bss and calls `brisc_main`, the one-time setup,
+//! then the host's commands.
+use crate::attention;
+use crate::constants::*;
+use crate::gpt_oss;
+use crate::hw::{fence, rd32, wr32};
+use crate::mesh;
+use crate::noc::{self, ATOMIC, NOC1_PEER, NOC1_WRITE, READ, WRITE, id};
+use crate::norm::{SCALE_WEIGHT_REPLAY, SQUARES_REPLAY};
+use crate::profile;
+use crate::sfpu;
+use crate::tensix::Tensix;
+
+/// Run once before the first command, from the matvec input's L1 (brisc.ld's .once), so it takes no image room.
+#[allow(unsafe_code)] // placed by the linker script, not called before .once is loaded
+#[unsafe(link_section = ".once")]
+#[inline(never)]
+fn hw_init() {
+    let mut t = Tensix::init();
+    // Resident replay bodies, recorded without executing or touching LRegs or Dst.
+    t.record_replay::<SQUARES_REPLAY, { sfpu::SFPU_SQUARES_BODY_INSTRUCTION_COUNT }>();
+    sfpu::sfpu_squares_body();
+    t.record_replay::<SCALE_WEIGHT_REPLAY, { sfpu::SFPU_SCALE_WEIGHT_BODY_INSTRUCTION_COUNT }>();
+    sfpu::sfpu_scale_weight_body();
+
+    // Each command buffer keeps what doesn't change between its commands.
+    let me = noc::own_coord();
+    noc::enable_cmd_fifos(0);
+    READ.wr(noc::TARG_ADDR_MID, 0);
+    READ.wr(noc::RET_ADDR_MID, 0);
+    READ.wr(noc::RET_ADDR_HI, me);
+    READ.wr(noc::PACKET_TAG, 0);
+    READ.wr(noc::CTRL, noc::CTRL_RD_NONPOSTED);
+    WRITE.wr(noc::TARG_ADDR_MID, 0);
+    WRITE.wr(noc::TARG_ADDR_HI, me);
+    WRITE.wr(noc::RET_ADDR_MID, 0);
+    WRITE.wr(noc::PACKET_TAG, 0);
+    WRITE.wr(noc::CTRL, noc::CTRL_WR_NONPOSTED);
+    // NoC 1's write buffer: only an expert pass's exchange post, on transaction ID 6.
+    noc::enable_cmd_fifos(1);
+    NOC1_WRITE.wr(noc::TARG_ADDR_MID, 0);
+    NOC1_WRITE.wr(noc::TARG_ADDR_HI, noc::own_coord_on(1));
+    NOC1_WRITE.wr(noc::PACKET_TAG, id::tag(id::EXCHANGE));
+    NOC1_WRITE.wr(noc::CTRL, noc::CTRL_WR_NONPOSTED);
+    // And its peer buffer (peer writes, on ID 0), used across chips only.
+    if mesh::SHARDS > mesh::PEERS {
+        NOC1_PEER.wr(noc::TARG_ADDR_MID, 0);
+        NOC1_PEER.wr(noc::TARG_ADDR_HI, noc::own_coord_on(1));
+        NOC1_PEER.wr(noc::RET_ADDR_MID, 0);
+        NOC1_PEER.wr(noc::PACKET_TAG, 0);
+        NOC1_PEER.wr(noc::CTRL, noc::CTRL_WR_NONPOSTED);
+    }
+    // The atomic buffer: this tile's arrival at a peer (mesh's barriers retarget only the tile).
+    ATOMIC.wr(noc::TARG_ADDR_MID, 0);
+    ATOMIC.wr(noc::RET_ADDR_LO, TT_L1_ATOMIC_RESULT_ADDR);
+    ATOMIC.wr(noc::RET_ADDR_MID, 0);
+    ATOMIC.wr(noc::RET_ADDR_HI, me);
+    ATOMIC.wr(noc::PACKET_TAG, 0);
+    ATOMIC.wr(noc::CTRL, noc::CTRL_AT_POSTED);
+    ATOMIC.wr(noc::AT_DATA, 1);
+    let arrival = TT_L1_ALLGATHER_ARRIVE_ADDR + mesh::peer_index() * 4;
+    ATOMIC.wr(noc::TARG_ADDR_LO, arrival);
+    ATOMIC.wr(noc::AT_LEN_BE, noc::AT_INCR_GET | ((arrival >> 2) & 3));
+    noc::reg_wr(0, noc::COUNTER_CLEAR, 0xFFFF);
+}
+
+// The boot jump at 0 (brisc.ld keeps .text.boot first and asserts it is one jump), then the stack and .bss: a firmware
+// load writes only text and data, so static variables would otherwise start with whatever the previous image left in L1.
+#[allow(unsafe_code)]
+mod boot {
+    core::arch::global_asm!(
+        ".section .text.boot, \"ax\"",
+        ".global _start",
+        "_start:",
+        "    j 3f",
+        ".section .text",
+        "3:",
+        "    li sp, 0xFFB02000",
+        "    la t0, __bss_start",
+        "    la t1, __bss_end",
+        "1:",
+        "    bgeu t0, t1, 2f",
+        "    sw zero, 0(t0)",
+        "    addi t0, t0, 4",
+        "    j 1b",
+        "2:",
+        "    call brisc_main",
+        "4:",
+        "    j 4b",
+    );
+}
+
+#[allow(unsafe_code)] // the name _start calls
+#[unsafe(no_mangle)]
+pub extern "C" fn brisc_main() -> ! {
+    hw_init();
+    // A helper tile serves its shard and stays out of the shards' barriers. It writes no tile's matvec input: only
+    // its shard's partial save and done word, after a task the shard sends once past this barrier.
+    if mesh::shard_index() >= TT_MAX_GLOBAL_SHARDS {
+        attention::helper();
+    }
+    // Peers gather into the matvec input, where hw_init's code is: none starts a command before every one left it.
+    mesh::barrier();
+    loop {
+        while rd32(TT_L1_GO_ADDR) == 0 {
+            fence();
+        }
+        let command = rd32(TT_L1_COMMAND_ADDR);
+        if command != TT_COMMAND_TOKEN && command != TT_COMMAND_PREFILL {
+            wr32(TT_L1_GO_ADDR, 0);
+            wr32(TT_L1_SENTINEL_ADDR, 0xBAD0_0000 | command);
+            continue;
+        }
+        let position = rd32(TT_L1_LAYER_POSITION_ADDR);
+        let layer_count = rd32(TT_L1_LAYER_COUNT_ADDR);
+        let flags = rd32(TT_L1_TOKEN_FLAGS_ADDR);
+        profile::begin();
+        if command == TT_COMMAND_TOKEN {
+            gpt_oss::token(rd32(TT_L1_TOKEN_INDEX_ADDR), position, layer_count, flags);
+        } else {
+            gpt_oss::prefill(position, rd32(TT_L1_PREFILL_COUNT_ADDR), layer_count, flags);
+        }
+        // Clear before the barrier: the host can post the next command as soon as shard 0 reports completion,
+        // while another shard is still leaving it.
+        wr32(TT_L1_GO_ADDR, 0);
+        fence();
+        mesh::barrier();
+        mesh::exchange_across_chips(0, 0, 0, 0, 1);
+        profile::stage(TT_PROFILE_COMPLETION);
+        if mesh::shard_index() == 0 {
+            wr32(TT_L1_SENTINEL_ADDR, TT_SENTINEL_TOKEN);
+        }
+    }
+}

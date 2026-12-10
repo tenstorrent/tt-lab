@@ -9,7 +9,6 @@
 #include "tokenizer.h"
 #include "tt_backend.h"
 
-#include <array>
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -436,43 +435,13 @@ int main(int argc, char **argv) {
             const HfWeights hf(hf_path);
             const size_t token_capacity = prompt_tokens.size() + generation_limit;
             GptOssModel model(hf, token_capacity, dump_directory, prompt_tokens.size());
-            const std::chrono::steady_clock::time_point prefill_begin = std::chrono::steady_clock::now();
+            const auto prefill_begin = std::chrono::steady_clock::now();
             const float *logits = model.prefill(prompt_tokens.data(), prompt_tokens.size());
-            const std::chrono::steady_clock::time_point prefill_end = std::chrono::steady_clock::now();
-            std::cout << formatted_prompt << std::flush;
-            const int32_t eos = hf.config().eos_token_id;
-            std::array<char, 8192> decoded;
-            size_t decoded_tokens = 0;
-            size_t decode_evaluations = 0;
-            double decode_seconds = 0.0;
-            for (size_t i = 0; i < generation_limit; ++i) {
-                const int32_t next = model.greedy(logits);
-                if (next == eos) {
-                    break;
-                }
-                ++decoded_tokens;
-                const size_t decoded_size = tokenizer.decode_to(next, decoded.data(), decoded.size());
-                std::cout.write(decoded.data(), std::streamsize(decoded_size));
-                std::cout << std::flush;
-                if (i + 1 < generation_limit) {
-                    const std::chrono::steady_clock::time_point decode_begin = std::chrono::steady_clock::now();
-                    logits = model.forward(next, prompt_tokens.size() + i);
-                    const std::chrono::steady_clock::time_point decode_end = std::chrono::steady_clock::now();
-                    decode_seconds += elapsed_seconds(decode_begin, decode_end);
-                    ++decode_evaluations;
-                }
-            }
-            std::cout << '\n' << std::flush;
-            const double prefill_seconds = elapsed_seconds(prefill_begin, prefill_end);
-            std::fprintf(stderr, "prefill: %zu tokens, %.3f s, %.3f t/s\n", prompt_tokens.size(), prefill_seconds,
-                         double(prompt_tokens.size()) / prefill_seconds);
-            std::fprintf(stderr, "generated: %zu tokens\n", decoded_tokens);
-            if (decode_evaluations > 0) {
-                std::fprintf(stderr, "decode: %zu evals, %.3f s, %.3f t/s\n", decode_evaluations, decode_seconds,
-                             double(decode_evaluations) / decode_seconds);
-            } else {
-                std::fprintf(stderr, "decode: 0 evals, 0.000 s, n/a t/s\n");
-            }
+            const double prefill_seconds = elapsed_seconds(prefill_begin, std::chrono::steady_clock::now());
+            print_generation(
+                tokenizer, formatted_prompt, prompt_tokens.size(), generation_limit, hf.config().eos_token_id,
+                prefill_seconds, model.greedy(logits),
+                [&](int32_t token, size_t position) { return model.greedy(model.forward(token, position)); });
             return 0;
         }
     } catch (const std::exception &error) {

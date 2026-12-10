@@ -37,7 +37,7 @@ struct ServeOptions {
     std::string host = "127.0.0.1";
     uint16_t port = 8000; // 0: any free port (the one chosen is printed)
     // HTTP on stdin and stdout instead of a socket, one connection, for tests and transcript replays where there is
-    // no network at all (a pool task has no loopback).
+    // no network at all (a sandbox without loopback).
     bool stdio = false;
     std::string api_key; // Empty: no Authorization needed.
 };

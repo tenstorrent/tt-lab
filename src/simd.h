@@ -17,6 +17,8 @@
 #define VEC_BYTES 64
 #elif defined(__AVX2__)
 #define VEC_BYTES 32
+#elif defined(__riscv_v_min_vlen) && __riscv_v_min_vlen >= 256
+#define VEC_BYTES 32
 #else
 #define VEC_BYTES 16
 #endif

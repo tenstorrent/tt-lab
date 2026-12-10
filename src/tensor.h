@@ -68,8 +68,6 @@ void matvec(const CpuTensor &matrix, const float *input, float *output);
 void matvec_add(const CpuTensor &matrix, const CpuTensor &bias, const float *input, float *output);
 void matvec_add_mxfp4_2880(const Mxfp4Matrix &matrix, const CpuTensor &bias, const float *input, float *output,
                            size_t expert);
-void matmul_add_f32(const CpuTensor &matrix, const CpuTensor &bias, const float *input, size_t token_count,
-                    float *output, float *workspace, float *transposed_input);
 void matmul_add(const CpuTensor &matrix, const CpuTensor &bias, const float *input, size_t token_count, float *output,
                 float *workspace, float *transposed_input);
 // Columns of 2880 inputs.
