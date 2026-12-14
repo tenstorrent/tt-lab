@@ -5,13 +5,13 @@
 //! expert's gate and up matvecs and SwiGLU on this shard's slice of the hidden dimension, the hidden vectors gathered,
 //! each expert's down rows of this shard's residual slice, and their weighted sum added onto the residual.
 use crate::constants::*;
+use crate::gpt_oss::norm;
 use crate::hw::{exp_approx, fence, recip_approx};
 use crate::isa::*;
 use crate::layout::LayerDesc;
 use crate::matvec::{self, Ahead, Dram, Next};
+use crate::mesh::noc::id;
 use crate::mesh::{self, PEERS, SHARDS, hidden_block_bound, residual_block_bound, residual_elements, residual_first};
-use crate::noc::id;
-use crate::norm;
 use crate::profile;
 use crate::sfpu;
 use crate::tensix::*;
@@ -24,8 +24,14 @@ const _: () = assert!(EXPERTS < 0xFF); // an exchange's tag is an expert + 1
 /// at output_base + b * row_bytes (unless row_bytes is 32, the caller sets the packer's destination Y stride, cfg 14,
 /// to it). Prefill's gate and up may hold two rows' values (rows 0..3 of each tile the first's, 4..7 the second's):
 /// with `quarters` 2 the second's output goes 32 bytes after the first's.
-pub fn swiglu_blocks(output_base: u32, first_block: u32, block_count: u32, gate_base: u32, quarters: u32,
-                     row_bytes: u32) {
+pub fn swiglu_blocks(
+    output_base: u32,
+    first_block: u32,
+    block_count: u32,
+    gate_base: u32,
+    quarters: u32,
+    row_bytes: u32,
+) {
     const UP_Z: u32 = (TT_SWIGLU_UP_L1_ADDR - TT_SWIGLU_GATE_L1_ADDR) / TT_SWIGLU_TILE_BYTES;
     const { assert!((TT_SWIGLU_UP_L1_ADDR - TT_SWIGLU_GATE_L1_ADDR) % TT_SWIGLU_TILE_BYTES == 0) };
     const { assert!(UP_Z + TT_MOE_BLOCKS <= 256 && TT_SWIGLU_TILE_BYTES == 16 * 16 * 2) };
@@ -171,9 +177,7 @@ fn router_top4_sfpu(logits: u32) -> ([u32; 4], [f32; 4]) {
         tti!(SfpIAdd { imm: 64, src: 4, dest: 6, mode: IADD_IMM | IADD_CC_NONE });
         tti!(SfpIAdd { imm: 65, src: 4, dest: 7, mode: IADD_IMM | IADD_CC_NONE });
     }
-    tti!(SfpConfig {
-        imm: 4, dest: 15, mode: CONFIG_IMM,
-    }); // paired value/index swaps; no ordinary index writes until disabled
+    tti!(SfpConfig { imm: 4, dest: 15, mode: CONFIG_IMM }); // paired value/index swaps; no ordinary index writes until disabled
     if EXPERTS == 128 {
         // Keep and sort four of each sixteen inputs per column; the discarded can't be top four.
         router_swap::<0, 1, SWAP_MIN02_MAX13>();
@@ -237,7 +241,13 @@ fn router_top4_sfpu(logits: u32) -> ([u32; 4], [f32; 4]) {
         selected[rank] = value;
         expert[rank] = sorted.bits(pos + if EXPERTS == 128 { 1 } else { 32 });
         if rank != 3 {
-            position[best] += if EXPERTS == 128 { 16 } else if pos & 1 != 0 { 15 } else { 1 };
+            position[best] += if EXPERTS == 128 {
+                16
+            } else if pos & 1 != 0 {
+                15
+            } else {
+                1
+            };
             head[best] = sorted.get(position[best]);
         }
     }
@@ -303,8 +313,14 @@ fn hidden(desc: &LayerDesc, expert: &[u32; 4], shard: u32) -> Ahead {
     // Every down bias goes in its own expert's output now (the last layer's reduction has read them); the first up
     // matvec's first strip wait (ID 2) completes them.
     for (i, &e) in expert.iter().enumerate() {
-        matvec::bfp8_bias_read(down_bias.offset(e * TT_GPT_OSS_DIM * 2), TT_MOE_DOWN4_L1_ADDR + i as u32 * TT_MOE_DOWN4_EXPERT_BYTES,
-                               down_first, down_count, id::AHEAD, TT_SWIGLU_TILE_BYTES);
+        matvec::bfp8_bias_read(
+            down_bias.offset(e * TT_GPT_OSS_DIM * 2),
+            TT_MOE_DOWN4_L1_ADDR + i as u32 * TT_MOE_DOWN4_EXPERT_BYTES,
+            down_first,
+            down_count,
+            id::AHEAD,
+            TT_SWIGLU_TILE_BYTES,
+        );
     }
     for selected in 0..4 {
         let s = slice[selected];
@@ -314,33 +330,75 @@ fn hidden(desc: &LayerDesc, expert: &[u32; 4], shard: u32) -> Ahead {
         let mut t = Tensix::assume_idle();
         let mut m = t.bfp8_matvec();
         // The previous expert's SwiGLU has read the gate array, so its bias goes in now, behind any strips read ahead.
-        matvec::bfp8_bias_read(gate_bias.offset(bias_offset), TT_SWIGLU_GATE_L1_ADDR, s.first, s.count, id::BLOCKING,
-                               TT_SWIGLU_TILE_BYTES);
+        matvec::bfp8_bias_read(
+            gate_bias.offset(bias_offset),
+            TT_SWIGLU_GATE_L1_ADDR,
+            s.first,
+            s.count,
+            id::BLOCKING,
+            TT_SWIGLU_TILE_BYTES,
+        );
         // Up's bias completes with its first strip read ahead (ID 2).
-        matvec::bfp8_bias_read(up_bias.offset(bias_offset), TT_SWIGLU_UP_L1_ADDR, s.first, s.count, id::AHEAD,
-                               TT_SWIGLU_TILE_BYTES);
-        ahead = matvec::blocks_dram(&mut m, gate_weight.offset(weight_offset), TT_SWIGLU_GATE_L1_ADDR,
-                                    TT_GPT_OSS_DIM, s.first, s.count, TT_MVMUL_B_L1_ADDR, 32, ahead,
-                                    Some(&Next { weight: up, blocks: s.count }));
+        matvec::bfp8_bias_read(
+            up_bias.offset(bias_offset),
+            TT_SWIGLU_UP_L1_ADDR,
+            s.first,
+            s.count,
+            id::AHEAD,
+            TT_SWIGLU_TILE_BYTES,
+        );
+        ahead = matvec::blocks_dram(
+            &mut m,
+            gate_weight.offset(weight_offset),
+            TT_SWIGLU_GATE_L1_ADDR,
+            TT_GPT_OSS_DIM,
+            s.first,
+            s.count,
+            TT_MVMUL_B_L1_ADDR,
+            32,
+            ahead,
+            Some(&Next { weight: up, blocks: s.count }),
+        );
         let next = if selected < 3 {
             let n = slice[selected + 1];
             Next { weight: gate_weight.offset(n.offset * TT_BFP8_STRIP_BYTES), blocks: n.count }
         } else {
             Next { weight: down_weight.offset(expert[0] * down_count * TT_BFP8_STRIP_BYTES), blocks: down_count }
         };
-        ahead = matvec::blocks_dram(&mut m, up, TT_SWIGLU_UP_L1_ADDR, TT_GPT_OSS_DIM, s.first, s.count,
-                                    TT_MVMUL_B_L1_ADDR, 32, ahead, Some(&next));
+        ahead = matvec::blocks_dram(
+            &mut m,
+            up,
+            TT_SWIGLU_UP_L1_ADDR,
+            TT_GPT_OSS_DIM,
+            s.first,
+            s.count,
+            TT_MVMUL_B_L1_ADDR,
+            32,
+            ahead,
+            Some(&next),
+        );
         profile::stage(TT_PROFILE_EXPERT);
-        swiglu_blocks(TT_MOE_HIDDEN_L1_ADDR + selected as u32 * TT_SWIGLU_OUTPUT_BYTES, s.first, s.count,
-                      TT_SWIGLU_GATE_L1_ADDR, 1, 32);
+        swiglu_blocks(
+            TT_MOE_HIDDEN_L1_ADDR + selected as u32 * TT_SWIGLU_OUTPUT_BYTES,
+            s.first,
+            s.count,
+            TT_SWIGLU_GATE_L1_ADDR,
+            1,
+            32,
+        );
         profile::stage(TT_PROFILE_SWIGLU);
     }
     mesh::allgather_strided(TT_MOE_HIDDEN_L1_ADDR, TT_SWIGLU_OUTPUT_BYTES, &gather_offset, &gather_bytes, PEERS);
     let chip_first = shard - shard % PEERS;
     let begin = hidden_block_bound(chip_first, SHARDS);
     let end = hidden_block_bound(chip_first + PEERS, SHARDS);
-    mesh::exchange_across_chips(TT_MOE_HIDDEN_L1_ADDR, begin * TT_MVMUL_TILE_DIM * 2, (end - begin) * TT_MVMUL_TILE_DIM * 2,
-                                TT_SWIGLU_OUTPUT_BYTES, 4);
+    mesh::exchange_across_chips(
+        TT_MOE_HIDDEN_L1_ADDR,
+        begin * TT_MVMUL_TILE_DIM * 2,
+        (end - begin) * TT_MVMUL_TILE_DIM * 2,
+        TT_SWIGLU_OUTPUT_BYTES,
+        4,
+    );
     ahead
 }
 
@@ -357,11 +415,18 @@ fn down(desc: &LayerDesc, expert: &[u32; 4], scale_bits: &[u32; 4], shard: u32, 
             weight: if selected < 3 { down_weight.offset(expert[selected + 1] * expert_stride) } else { down_weight },
             blocks: block_count,
         };
-        ahead = matvec::blocks_dram(&mut m, down_weight.offset(expert[selected] * expert_stride),
-                                    TT_MOE_DOWN4_L1_ADDR + selected as u32 * TT_MOE_DOWN4_EXPERT_BYTES,
-                                    TT_GPT_OSS_DIM, first_block, block_count,
-                                    TT_MOE_HIDDEN_L1_ADDR + selected as u32 * TT_SWIGLU_OUTPUT_BYTES, 32, ahead,
-                                    if selected < 3 { Some(&next) } else { None });
+        ahead = matvec::blocks_dram(
+            &mut m,
+            down_weight.offset(expert[selected] * expert_stride),
+            TT_MOE_DOWN4_L1_ADDR + selected as u32 * TT_MOE_DOWN4_EXPERT_BYTES,
+            TT_GPT_OSS_DIM,
+            first_block,
+            block_count,
+            TT_MOE_HIDDEN_L1_ADDR + selected as u32 * TT_SWIGLU_OUTPUT_BYTES,
+            32,
+            ahead,
+            if selected < 3 { Some(&next) } else { None },
+        );
     }
     profile::stage(TT_PROFILE_EXPERT);
     reduce_blocks(scale_bits, first_block, block_count, TT_MOE_RESIDUAL_L1_ADDR, DownOutputs::Tiles);
@@ -401,11 +466,27 @@ pub fn moe(post_norm: Dram, desc: &LayerDesc) {
     let output = TT_BF16_MVMUL_OUT_L1_ADDR + slice.offset;
     matvec::bf16_bias_read_ahead(Format::Fp32, bias, slice.rows / TT_MVMUL_TILE_DIM, output);
     let router = Next { weight: router_weight, blocks: slice.rows / TT_MVMUL_TILE_DIM };
-    let router_ahead = norm::rms_norm_to_bf16(TT_MOE_RESIDUAL_L1_ADDR, post_norm, TT_MVMUL_B_L1_ADDR,
-                                              TT_RMS_SCALAR_L1_ADDR, Some(&router), false, TT_RMS_WEIGHT_L1_ADDR);
+    let router_ahead = norm::rms_norm_to_bf16(
+        TT_MOE_RESIDUAL_L1_ADDR,
+        post_norm,
+        TT_MVMUL_B_L1_ADDR,
+        TT_RMS_SCALAR_L1_ADDR,
+        Some(&router),
+        false,
+        TT_RMS_WEIGHT_L1_ADDR,
+    );
     profile::stage(TT_PROFILE_NORM);
-    let _ = matvec::bf16_bias_dram(Format::Fp32, router_weight, bias, TT_GPT_OSS_DIM, slice.rows / TT_MVMUL_TILE_DIM,
-                                   output, TT_MVMUL_B_L1_ADDR, router_ahead, None);
+    let _ = matvec::bf16_bias_dram(
+        Format::Fp32,
+        router_weight,
+        bias,
+        TT_GPT_OSS_DIM,
+        slice.rows / TT_MVMUL_TILE_DIM,
+        output,
+        TT_MVMUL_B_L1_ADDR,
+        router_ahead,
+        None,
+    );
     if slice.parts > 1 {
         mesh::group_range(TT_BF16_MVMUL_OUT_L1_ADDR, slice.offset, slice.rows * 4, slice.first, slice.parts);
         fence(); // top four reads logits peers wrote

@@ -108,14 +108,38 @@ macro_rules! tti {
 /// `$body` eight times with `$i` = 0..8 as a constant: a loop unrolled that LLVM's default threshold leaves rolled.
 macro_rules! unroll8 {
     ($i:ident => $body:block) => {{
-        { const $i: u32 = 0; $body }
-        { const $i: u32 = 1; $body }
-        { const $i: u32 = 2; $body }
-        { const $i: u32 = 3; $body }
-        { const $i: u32 = 4; $body }
-        { const $i: u32 = 5; $body }
-        { const $i: u32 = 6; $body }
-        { const $i: u32 = 7; $body }
+        {
+            const $i: u32 = 0;
+            $body
+        }
+        {
+            const $i: u32 = 1;
+            $body
+        }
+        {
+            const $i: u32 = 2;
+            $body
+        }
+        {
+            const $i: u32 = 3;
+            $body
+        }
+        {
+            const $i: u32 = 4;
+            $body
+        }
+        {
+            const $i: u32 = 5;
+            $body
+        }
+        {
+            const $i: u32 = 6;
+            $body
+        }
+        {
+            const $i: u32 = 7;
+            $body
+        }
     }};
 }
 
@@ -343,8 +367,10 @@ pub fn wait_equal(addr: u32, value: u32) {
 pub fn fma(a: f32, b: f32, c: f32) -> f32 {
     let r: f32;
     // SAFETY: a register-only instruction.
-    unsafe { asm!("fmadd.s {r}, {a}, {b}, {c}", r = lateout(freg) r, a = in(freg) a, b = in(freg) b, c = in(freg) c,
-                  options(pure, nomem, nostack)) }
+    unsafe {
+        asm!("fmadd.s {r}, {a}, {b}, {c}", r = lateout(freg) r, a = in(freg) a, b = in(freg) b, c = in(freg) c,
+                  options(pure, nomem, nostack))
+    }
     r
 }
 
@@ -353,8 +379,10 @@ pub fn fma(a: f32, b: f32, c: f32) -> f32 {
 pub fn fnmsub(a: f32, b: f32, c: f32) -> f32 {
     let r: f32;
     // SAFETY: as fma.
-    unsafe { asm!("fnmsub.s {r}, {a}, {b}, {c}", r = lateout(freg) r, a = in(freg) a, b = in(freg) b, c = in(freg) c,
-                  options(pure, nomem, nostack)) }
+    unsafe {
+        asm!("fnmsub.s {r}, {a}, {b}, {c}", r = lateout(freg) r, a = in(freg) a, b = in(freg) b, c = in(freg) c,
+                  options(pure, nomem, nostack))
+    }
     r
 }
 

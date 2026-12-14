@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What the firmware and the host share: L1 addresses (the control block the host writes, the buffers), sizes
-//! and the model's shapes. This file is their source: tools/constants_h.py writes them as C macros for the host
-//! (_out/fw/constants.h, which src/constants.h includes).
+//! and the model's shapes. This file is their source: the host includes it (src/host/main.rs), and fwcheck
+//! reads it, by path.
 #![allow(dead_code)] // the host's constants too
 
 // The ARC firmware writes its throttle state here on every Tensix, at any time; the image leaves it alone.
@@ -155,7 +155,8 @@ pub const TT_PREFILL_ATTENTION_OUT_L1_ADDR: u32 = TT_SWIGLU_GATE_L1_ADDR;
 // And its running outputs between chunks, eight rows' FP32 Dst rows at a time, each followed by the rows' maxima and
 // denominators; with a spread cache, one per quarter of the positions (a decode token's four too, for the exchange).
 pub const TT_ATTENTION_OUTPUT_SAVE_L1_ADDR: u32 = TT_SWIGLU_GATE_L1_ADDR + 0x8000;
-pub const TT_ATTENTION_PARTIAL_BYTES: u32 = 2112;
+// Each save is a query group's head outputs, then the heads' maxima and denominators, all FP32.
+pub const TT_ATTENTION_PARTIAL_BYTES: u32 = (TT_GPT_OSS_HEAD_SIZE + 2) * TT_GPT_OSS_QUERY_GROUP * 4;
 // A prefill batch's full-attention pass may split each quarter's positions (the whole cache's on one chip) into spans
 // over the shard's group of tiles: each tile keeps its span's saves as the quarter's, and the tile combining a token
 // reads the token's other spans into saves of their own past the quarters' (attention_spans_read).
@@ -247,6 +248,9 @@ pub const TT_PREFILL_ROUTE_BYTES: u32 = 32;
 pub const TT_PREFILL_ROUTES_L1_ADDR: u32 = TT_L1_BYTES - TT_PREFILL_MAX_TOKENS * TT_PREFILL_ROUTE_BYTES;
 pub const TT_PREFILL_ORDER_L1_ADDR: u32 = TT_PREFILL_ROUTES_L1_ADDR - TT_PREFILL_MAX_TOKENS * 4 * 4;
 pub const TT_PREFILL_EXPERT_END_L1_ADDR: u32 = TT_PREFILL_ORDER_L1_ADDR - TT_GPT_OSS_MAX_EXPERTS * 4;
+// An expert pass matvec's bias blocks, read once from the tile holding the bias tensor (each output's then from here).
+pub const TT_PREFILL_BIAS_STAGE_BYTES: u32 = 1024;
+pub const TT_PREFILL_BIAS_STAGE_L1_ADDR: u32 = TT_PREFILL_EXPERT_END_L1_ADDR - TT_PREFILL_BIAS_STAGE_BYTES;
 pub const TT_PREFILL_GROUP_BYTES: u32 = TT_GPT_OSS_QUERY_WIDTH * TT_MVMUL_GROUP_ROW_BYTES / TT_MVMUL_TILE_DIM;
 pub const TT_PREFILL_DIM_GROUP_BYTES: u32 = TT_GPT_OSS_DIM * TT_MVMUL_GROUP_ROW_BYTES / TT_MVMUL_TILE_DIM;
 pub const TT_RMS_PARTIALS: u32 = 64;
@@ -270,17 +274,16 @@ pub const TT_GPT_OSS_QUERY_GROUP: u32 = TT_GPT_OSS_QUERY_HEADS / TT_GPT_OSS_KV_H
 pub const TT_GPT_OSS_SLIDING_WINDOW: u32 = 128;
 pub const TT_GPT_OSS_QUERY_WIDTH: u32 = TT_GPT_OSS_QUERY_HEADS * TT_GPT_OSS_HEAD_SIZE;
 pub const TT_GPT_OSS_KV_WIDTH: u32 = TT_GPT_OSS_KV_HEADS * TT_GPT_OSS_HEAD_SIZE;
-pub const TT_MVMUL_K_TILES: u32 = TT_GPT_OSS_DIM / TT_MVMUL_TILE_DIM;
 pub const TT_QUERY_ROW_BLOCKS: u32 = TT_GPT_OSS_QUERY_WIDTH / TT_MVMUL_TILE_DIM;
 pub const TT_KV_ROW_BLOCKS: u32 = TT_GPT_OSS_KV_WIDTH / TT_MVMUL_TILE_DIM;
 pub const TT_DIM_ROW_BLOCKS: u32 = TT_GPT_OSS_DIM / TT_MVMUL_TILE_DIM;
 pub const TT_LOGITS_ROW_BLOCKS: u32 = TT_GPT_OSS_VOCAB / TT_MVMUL_TILE_DIM;
-pub const TT_SWIGLU_EXPERT_BYTES: u32 = TT_MVMUL_K_TILES * TT_SWIGLU_TILE_BYTES;
+pub const TT_SWIGLU_EXPERT_BYTES: u32 = TT_DIM_ROW_BLOCKS * TT_SWIGLU_TILE_BYTES;
 pub const TT_SWIGLU_OUTPUT_BYTES: u32 = TT_MOE_BLOCKS * 128;
 pub const TT_MVMUL_BFP8_TILE_EXP_BYTES: u32 = 16;
 pub const TT_MVMUL_BFP8_TILE_DATUM_BYTES: u32 = TT_MVMUL_TILE_DIM * TT_MVMUL_TILE_DIM;
-pub const TT_BFP8_STRIP_EXP_BYTES: u32 = TT_MVMUL_K_TILES * TT_MVMUL_BFP8_TILE_EXP_BYTES;
-pub const TT_BFP8_STRIP_DATUM_BYTES: u32 = TT_MVMUL_K_TILES * TT_MVMUL_BFP8_TILE_DATUM_BYTES;
+pub const TT_BFP8_STRIP_EXP_BYTES: u32 = TT_DIM_ROW_BLOCKS * TT_MVMUL_BFP8_TILE_EXP_BYTES;
+pub const TT_BFP8_STRIP_DATUM_BYTES: u32 = TT_DIM_ROW_BLOCKS * TT_MVMUL_BFP8_TILE_DATUM_BYTES;
 pub const TT_BFP8_STRIP_BYTES: u32 = TT_BFP8_STRIP_EXP_BYTES + TT_BFP8_STRIP_DATUM_BYTES;
 pub const TT_LAYER_DESC_WORDS: u32 = 48;
 pub const TT_LAYER_DESC_BYTES: u32 = TT_LAYER_DESC_WORDS * 4;
@@ -304,35 +307,52 @@ const _: () = {
     assert!(TT_L1_HELPER_TASK_ADDR == TT_L1_HELPER_DONE_ADDR + 4);
     assert!(TT_RMS_PARTIAL_L1_ADDR + TT_RMS_PARTIALS * size_of::<f32>() as u32 <= TT_RMS_SCALAR_L1_ADDR);
     assert!(TT_ROPE_SIN_L1_ADDR + TT_ROPE_TABLE_ENTRIES * size_of::<f32>() as u32 <= TT_RMS_PARTIAL_L1_ADDR);
-    assert!(TT_ATTENTION_DOT_L1_ADDR + TT_GPT_OSS_QUERY_GROUP * TT_ATTENTION_BLOCK_TOKENS * size_of::<f32>() as u32
-            <= TT_ATTENTION_P_L1_ADDR);
-    assert!(TT_ATTENTION_P_L1_ADDR + TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_GPT_OSS_QUERY_GROUP * size_of::<u16>() as u32
-            <= TT_ATTENTION_SCORE_L1_ADDR);
-    assert!(TT_ATTENTION_SCORE_L1_ADDR
-            + TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_GPT_OSS_QUERY_GROUP * size_of::<f32>() as u32
-            <= TT_ATTENTION_STATS_L1_ADDR);
-    assert!(TT_ATTENTION_STATS_L1_ADDR + TT_ATTENTION_ROWS_MAX * TT_ATTENTION_BLOCK_TOKENS * size_of::<f32>() as u32
-            <= TT_ATTENTION_QUERY_FACE_L1_ADDR);
-    assert!(TT_ATTENTION_QUERY_FACE_L1_ADDR + TT_GPT_OSS_KV_HEADS * TT_ATTENTION_QUERY_FACE_BYTES
-            <= TT_ATTENTION_KEY_CHUNK_L1_ADDR);
-    assert!(TT_LAYER_DESC_L1_ADDR + TT_GPT_OSS_MAX_LAYERS * TT_LAYER_DESC_BYTES
-            <= TT_MOE_HIDDEN_L1_ADDR, "layer descriptors overlap gathered SwiGLU outputs");
+    assert!(
+        TT_ATTENTION_DOT_L1_ADDR + TT_GPT_OSS_QUERY_GROUP * TT_ATTENTION_BLOCK_TOKENS * size_of::<f32>() as u32
+            <= TT_ATTENTION_P_L1_ADDR
+    );
+    assert!(
+        TT_ATTENTION_P_L1_ADDR + TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_GPT_OSS_QUERY_GROUP * size_of::<u16>() as u32
+            <= TT_ATTENTION_SCORE_L1_ADDR
+    );
+    assert!(
+        TT_ATTENTION_SCORE_L1_ADDR + TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_GPT_OSS_QUERY_GROUP * size_of::<f32>() as u32
+            <= TT_ATTENTION_STATS_L1_ADDR
+    );
+    assert!(
+        TT_ATTENTION_STATS_L1_ADDR + TT_ATTENTION_ROWS_MAX * TT_ATTENTION_BLOCK_TOKENS * size_of::<f32>() as u32
+            <= TT_ATTENTION_QUERY_FACE_L1_ADDR
+    );
+    assert!(
+        TT_ATTENTION_QUERY_FACE_L1_ADDR + TT_GPT_OSS_KV_HEADS * TT_ATTENTION_QUERY_FACE_BYTES
+            <= TT_ATTENTION_KEY_CHUNK_L1_ADDR
+    );
+    assert!(
+        TT_LAYER_DESC_L1_ADDR + TT_GPT_OSS_MAX_LAYERS * TT_LAYER_DESC_BYTES <= TT_MOE_HIDDEN_L1_ADDR,
+        "layer descriptors overlap gathered SwiGLU outputs"
+    );
     assert!(TT_ROPE_SIN_L1_ADDR == TT_ROPE_COS_L1_ADDR + TT_PREFILL_ROPE_BYTES / 2);
     assert!(TT_PREFILL_ROPE_L1_ADDR % 64 == 0);
     assert!(TT_PREFILL_STAGE_L1_ADDR % 64 == 0);
     assert!(TT_GPT_OSS_QUERY_WIDTH >= TT_GPT_OSS_DIM);
     assert!(TT_PREFILL_QUERY_L1_ADDR + TT_MVMUL_ROWS_MAX * TT_ATTENTION_QUERY_FACE_BYTES <= TT_PREFILL_KEY_F32_L1_ADDR);
-    assert!(TT_PREFILL_KEY_F32_L1_ADDR + TT_MVMUL_ROWS_MAX * TT_GPT_OSS_HEAD_SIZE * size_of::<f32>() as u32
-            <= TT_ATTENTION_KEY_F32_L1_ADDR);
+    assert!(
+        TT_PREFILL_KEY_F32_L1_ADDR + TT_MVMUL_ROWS_MAX * TT_GPT_OSS_HEAD_SIZE * size_of::<f32>() as u32
+            <= TT_ATTENTION_KEY_F32_L1_ADDR
+    );
     assert!(TT_PREFILL_KV_L1_ADDR + TT_MVMUL_ROWS_MAX * TT_ATTENTION_CACHE_ROW_BYTES <= TT_PREFILL_VALUE_L1_ADDR);
     // The value pieces: a row 64 bytes a piece (two at most), from piece 0's.
     assert!(TT_PREFILL_VALUE_L1_ADDR % 64 == 0);
     assert!(TT_PREFILL_VALUE_L1_ADDR + TT_MVMUL_ROWS_MAX * 2 * TT_ATTENTION_CACHE_ROW_BYTES <= TT_ROPE_COS_L1_ADDR);
-    assert!(TT_ATTENTION_VALUE_CHUNK_L1_ADDR + TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_ATTENTION_CACHE_ROW_BYTES
-            <= TT_PCIE_STAGE_ADDR, "attention scratch overlaps PCIe staging");
+    assert!(
+        TT_ATTENTION_VALUE_CHUNK_L1_ADDR + TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_ATTENTION_CACHE_ROW_BYTES
+            <= TT_PCIE_STAGE_ADDR,
+        "attention scratch overlaps PCIe staging"
+    );
     assert!(TT_PREFILL_MOE_INPUT_L1_ADDR > TT_RMS_SCALAR_L1_ADDR);
     assert!(TT_PREFILL_MOE_INPUT_L1_ADDR % 64 == 0);
     assert!(TT_PREFILL_PASS_STAGE_L1_ADDR >= TT_PREFILL_MOE_INPUT_L1_ADDR + TT_MVMUL_ROWS_MAX * TT_GPT_OSS_DIM * 2);
-    assert!(TT_PREFILL_PASS_STAGE_L1_ADDR + TT_PREFILL_PASS_GROUPS_MAX * TT_PREFILL_CHIP_GROUP_BYTES
-            <= TT_PCIE_STAGE_ADDR);
+    assert!(
+        TT_PREFILL_PASS_STAGE_L1_ADDR + TT_PREFILL_PASS_GROUPS_MAX * TT_PREFILL_CHIP_GROUP_BYTES <= TT_PCIE_STAGE_ADDR
+    );
 };

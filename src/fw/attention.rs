@@ -9,15 +9,17 @@
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::constants::*;
-use crate::hw::{At, Rows, bf16_to_f32, div, exp_approx, fence, fence_l1, fma, push, rd16, rd32, rd32_at, rdf,
-                recip_approx, rem, wait_equal, wait_reached, wr32, wr32_at, wrf};
+use crate::gpt_oss::norm;
+use crate::hw::{
+    At, Rows, bf16_to_f32, cfg, div, exp_approx, fence, fence_l1, fma, push, rd16, rd32, rd32_at, rdf, recip_approx,
+    rem, wait_equal, wait_reached, wr32, wr32_at, wrf,
+};
 use crate::isa::*;
-use crate::layout::task::Kind;
 use crate::layout::LayerDesc;
+use crate::layout::task::Kind;
 use crate::matvec::{self, Ahead, Dram, Next};
+use crate::mesh::noc::{self, id};
 use crate::mesh::{self, PEERS, SHARDS, residual_block_bound};
-use crate::noc::{self, id};
-use crate::norm;
 use crate::profile;
 use crate::sfpu;
 use crate::tensix::{self, *};
@@ -93,7 +95,11 @@ impl KvCache {
         }
         let offset = block % TT_KV_SPREAD_BLOCKS;
         let piece = rem(block / TT_KV_SPREAD_BLOCKS, self.pieces);
-        (piece, div(block, TT_KV_SPREAD_BLOCKS * self.pieces) * TT_KV_SPREAD_BLOCKS + offset, TT_KV_SPREAD_BLOCKS - offset)
+        (
+            piece,
+            div(block, TT_KV_SPREAD_BLOCKS * self.pieces) * TT_KV_SPREAD_BLOCKS + offset,
+            TT_KV_SPREAD_BLOCKS - offset,
+        )
     }
 }
 
@@ -127,8 +133,13 @@ fn first_half_rows(rows: u32) -> u32 {
 /// `dst`, under transaction `read_id` (the caller waits). A quarter's blocks are consecutive in its piece.
 #[inline(never)]
 pub fn load_blocks(cache: &KvCache, values: u32, quarter: u32, first_block: u32, blocks: u32, dst: u32, read_id: u32) {
-    matvec::read_strip(*cache.piece.at(quarter), values + first_block * TT_ATTENTION_KEY_BLOCK_BYTES,
-                       blocks * TT_ATTENTION_KEY_BLOCK_BYTES, dst, read_id);
+    matvec::read_strip(
+        *cache.piece.at(quarter),
+        values + first_block * TT_ATTENTION_KEY_BLOCK_BYTES,
+        blocks * TT_ATTENTION_KEY_BLOCK_BYTES,
+        dst,
+        read_id,
+    );
 }
 
 /// Rows go through the Matrix Unit eight at a time; each eight rows have their own query faces.
@@ -157,6 +168,66 @@ pub fn stage_query_faces(query: u32, faces: u32, first: u32, heads: u32) {
 
 /// The scores' setup for one group of eight rows, or two (`groups`: the second's staged query faces right after the
 /// first's, so one unpack puts both in a SrcB bank, rows 0-31 and 32-63).
+/// A prefill batch's query faces staged by the Tensix, as stage_query_faces stages them (faces_begin, faces_row for
+/// each row, faces_end): each piece's row of queries (its heads' 16-value slices in order) unpacked into Dst rows
+/// head * KEY_TILES + slice, then one single-row pack per head and slice to face row slice * GROUP + head (the pack's
+/// destination Y steps a slice's face rows, Z a head). BRISC copying them was 800 cycles a row.
+pub fn faces_begin() {
+    tensix::wait(WAIT_UNPACK0 | WAIT_FPU | WAIT_SFPU | WAIT_PACK); // the configuration changes under no work
+    math_pack_config(Format::Bf16, Format::Bf16, Format::Bf16, false);
+    pack_config(false, false, false);
+    unpack0_config(Format::Bf16, 128, 1, 0, false, true);
+    unpack0_destination(128);
+    pack_source_y_stride(32);
+    cfg(14, (GROUP * TT_MVMUL_TILE_DIM * 2) << 16); // packer destination Y stride: a slice's face rows
+    cfg(15, TT_MVMUL_TILE_DIM * 2); // packer destination Z stride: one face row, the next head
+    cfg(57, 8 * TT_MVMUL_TILE_DIM * 2); // unpack0 destination Z stride: a 128-value unpack's 8 Dst rows
+    tti!(SetAdcXx { adcs: ADC_UNPACK0, x_end: 127, x_start: 0 });
+}
+
+/// A row's faces at `faces` from its pieces' queries at query + piece * stride, `piece_heads` heads each.
+pub fn faces_row(query: u32, stride: u32, pieces: u32, piece_heads: u32, faces: u32) {
+    const { assert!(TT_GPT_OSS_HEAD_SIZE == 128 / 2) }; // two heads a 128-value unpack
+    tti!(StallWait { stall: STALL_UNPACK, wait: WAIT_PACK }); // the previous row's packs have read Dst
+    for p in 0..pieces {
+        tti!(StallWait { stall: STALL_THCON, wait: WAIT_UNPACK0 });
+        set_base_pipelined(Base::Unpack0, query + p * stride);
+        tti!(SetAdc { adcs: ADC_UNPACK0, channel: Channel::Ch0, dim: Dim::Y, value: 0 });
+        push(SetAdc { adcs: ADC_UNPACK0, channel: Channel::Ch1, dim: Dim::Y, value: 2 * p * piece_heads * KEY_TILES });
+        tti!(SetAdc { adcs: ADC_UNPACK0, channel: Channel::Ch1, dim: Dim::Z, value: 0 });
+        for _ in 0..piece_heads / 2 {
+            tti!(Unpacr { ch0_y: 1, ch1_z: 1, ..Unpacr::A }); // source +256 bytes, destination +8 Dst rows
+        }
+    }
+    tti!(StallWait { stall: STALL_THCON, wait: WAIT_PACK });
+    set_base_pipelined(Base::Pack, faces);
+    tti!(StallWait { stall: STALL_PACK, wait: WAIT_UNPACK0 });
+    tti!(SetAdc { adcs: ADC_PACK, channel: Channel::Ch0, dim: Dim::Y, value: 0 });
+    for head in 0..pieces * piece_heads {
+        push(SetAdc { adcs: ADC_PACK, channel: Channel::Ch1, dim: Dim::Z, value: head });
+        tti!(SetAdc { adcs: ADC_PACK, channel: Channel::Ch1, dim: Dim::Y, value: 0 });
+        for _ in 0..KEY_TILES {
+            tti!(Pacr { addr_mod: 3, rows: 1, last: true, ..Pacr::ALL }); // next Dst row, next slice
+        }
+    }
+}
+
+/// The faces are in L1 for the passes, and the configuration as the matvecs leave it.
+pub fn faces_end() {
+    tensix::wait(WAIT_PACK);
+    tti!(SetAdcXy { adcs: ADC_PACK, ch1_y: 0, ch1_x: 0, ch0_y: 0, ch0_x: 0, set: CH0_Y | CH1_Y });
+    tti!(SetAdc { adcs: ADC_PACK, channel: Channel::Ch1, dim: Dim::Z, value: 0 });
+    tti!(SetAdc { adcs: ADC_UNPACK0, channel: Channel::Ch0, dim: Dim::Y, value: 0 });
+    tti!(SetAdc { adcs: ADC_UNPACK0, channel: Channel::Ch1, dim: Dim::Z, value: 0 });
+    tti!(SetAdc { adcs: ADC_UNPACK0, channel: Channel::Ch1, dim: Dim::Y, value: 0 });
+    tensix::wait(WAIT_UNPACK0 | WAIT_PACK);
+    cfg(14, 0);
+    cfg(15, 0);
+    cfg(57, 0);
+    unpack0_destination(16); // as the matvecs leave it, which SwiGLU's unpacks rely on
+    tti!(SetAdcXx { adcs: ADC_UNPACK0, x_end: 63, x_start: 0 });
+}
+
 fn scores_setup(faces: u32, groups: u32) {
     math_pack_config(Format::Bf16, Format::Bf16, Format::Fp32, true);
     pack_config(true, true, false);
@@ -227,7 +298,11 @@ fn scores_chunk<const PAIR: bool>(blocks: u32) {
         push(ZeroAcc { mode: ZeroMode::Face, dst_32b: true, revert: false, addr_mod: 0, index: face });
         if PAIR {
             push(ZeroAcc {
-                mode: ZeroMode::Face, dst_32b: true, revert: false, addr_mod: 0, index: PAIR_ROW / 16 + face,
+                mode: ZeroMode::Face,
+                dst_32b: true,
+                revert: false,
+                addr_mod: 0,
+                index: PAIR_ROW / 16 + face,
             });
         }
         face += 1;
@@ -361,9 +436,7 @@ fn rescale_output(alpha: &[f32; GROUP as usize]) {
 fn rescale_running() {
     tti!(StallWait { stall: STALL_SFPU, wait: WAIT_FPU });
     sfpu::sfpu_attention_rescale::<OUTPUT_ROW, ALPHA_ROW>();
-    tti!(StallWait {
-        stall: STALL_MATH, wait: WAIT_SFPU,
-    }); // the P.V's MVMULs accumulate into the rows the SFPU rescales
+    tti!(StallWait { stall: STALL_MATH, wait: WAIT_SFPU }); // the P.V's MVMULs accumulate into the rows the SFPU rescales
 }
 
 /// Normalizes the output and turns its rows of four heads a tile into rows of four tiles a head (SFPTRANSP), so each
@@ -453,8 +526,16 @@ fn softmax(stats: u32, tokens: u32, second: bool) {
 /// (`query`) come out scaled by the scores' 1/sqrt(64), exactly, so staging them is a copy. Each row after the first
 /// waits in the Tensix for the previous row's pack; BRISC waits for the last.
 #[allow(clippy::too_many_arguments)]
-pub fn rope(src_base: u32, dst_base: u32, heads: u32, query: bool, rows: u32, table: u32, src_stride: u32,
-            dst_stride: u32) {
+pub fn rope(
+    src_base: u32,
+    dst_base: u32,
+    heads: u32,
+    query: bool,
+    rows: u32,
+    table: u32,
+    src_stride: u32,
+    dst_stride: u32,
+) {
     const { assert!(TT_GPT_OSS_QUERY_HEADS <= 64 && TT_GPT_OSS_KV_HEADS <= 64) };
     setup_f32_sfpu(Format::Bf16);
     for row in 0..rows {
@@ -533,10 +614,10 @@ fn load_output(addr: u32) {
     tensix::wait(WAIT_UNPACK0); // before the SFPU rescales the rows and P.V reconfigures the unpacker
 }
 
-/// The pass's rows' softmax state into Dst (a statistics block per eight rows, STATS_ROW on): each row's maximum in
-/// the even columns and its denominator in the odd ones, through the pattern BRISC writes for the unpacker.
+/// The pattern stats_load unpacks for a pass's rows: each row's maximum in the even columns and its denominator in the
+/// odd ones.
 #[inline(never)]
-fn stats_load(maximum: &[f32], denominator: &[f32], groups: u32) {
+pub fn stats_store(maximum: &[f32], denominator: &[f32], groups: u32) {
     let rows = (groups * GROUP) as usize;
     for (row, (&m, &d)) in maximum.iter().zip(denominator).take(rows).enumerate() {
         let lanes = TT_ATTENTION_STATS_L1_ADDR + row as u32 * TT_ATTENTION_BLOCK_TOKENS * 4;
@@ -547,6 +628,10 @@ fn stats_load(maximum: &[f32], denominator: &[f32], groups: u32) {
         });
     }
     fence_l1();
+}
+
+/// The pass's rows' softmax state (stats_store's pattern) into Dst, a statistics block per eight rows, STATS_ROW on.
+fn stats_load(groups: u32) {
     setup_f32_sfpu(Format::Fp32);
     set_base(Base::Unpack0, TT_ATTENTION_STATS_L1_ADDR);
     tti!(SetAdcXx { adcs: ADC_UNPACK0, x_end: BLOCK_VALUES - 1, x_start: 0 });
@@ -600,8 +685,16 @@ fn store_partial(addr: u32, maximum: &[f32], denominator: &[f32]) {
 /// corrected ones added in quarter order; then normalized and packed to output_base. With `halves`, each quarter is
 /// in two halves, the shard's and its helper's (parts 2 q and 2 q + 1), combined in part order.
 #[allow(clippy::too_many_arguments)]
-pub fn combine(group: u32, groups: u32, count: u32, quarters: u32, halves: u32, head_first: u32, heads: u32,
-               output_base: u32) {
+pub fn combine(
+    group: u32,
+    groups: u32,
+    count: u32,
+    quarters: u32,
+    halves: u32,
+    head_first: u32,
+    heads: u32,
+    output_base: u32,
+) {
     // Quarters fill a run of positions at a time, in order: quarter q holds any once count passes q runs, and more
     // than helper_runs() (so its helper ran) once count passes helper_runs() x quarters + q runs.
     let helper_runs = if halves != 0 { helper_runs() } else { 0 };
@@ -701,8 +794,20 @@ fn span_save(span: u32, index: u32, tokens: u32) -> u32 {
 /// positions (`split_count` the batch's last token's): on one chip combined as combine combines quarters; across
 /// chips, when more than one does, into the quarter's save.
 #[allow(clippy::too_many_arguments)]
-fn combine_spans(group: u32, groups: u32, count: u32, split_count: u32, quarter: u32, quarters: u32, spans: u32,
-                 head_first: u32, heads: u32, output_base: u32, index: u32, tokens: u32) {
+fn combine_spans(
+    group: u32,
+    groups: u32,
+    count: u32,
+    split_count: u32,
+    quarter: u32,
+    quarters: u32,
+    spans: u32,
+    head_first: u32,
+    heads: u32,
+    output_base: u32,
+    index: u32,
+    tokens: u32,
+) {
     let rows = quarter_rows(count, quarter, quarters);
     let split_rows = quarter_rows(split_count, quarter, quarters);
     let mut used = 1;
@@ -732,6 +837,8 @@ pub struct PassScope {
     pub face_row: u32,
     /// The chunk's keys and values are already in L1 (one chunk).
     pub preloaded: bool,
+    /// The rows' softmax state is already in L1 at TT_ATTENTION_STATS_L1_ADDR (stats_store).
+    pub stats_stored: bool,
     /// One token, a spread cache: only the quarter's first half (1, the shard's) or second half (2, its helper's;
     /// `cache`'s piece then starts at the half's first block); saves as part 2 quarter + half - 1.
     pub half: u32,
@@ -756,9 +863,16 @@ pub struct PassScope {
 /// maximum starts at the sink and whose denominator has the sink's term only for part 0, and leaves each eight rows'
 /// result (output, maxima, denominators) in their save for combine.
 #[allow(clippy::too_many_arguments)]
-pub fn pass(cache: &KvCache, sink_first: u32, heads: u32, tokens: u32, first_count: u32, output_base: u32,
-            scope: PassScope) {
-    let PassScope { quarter, face_row, preloaded, half, save_groups, span, spans, split_count } = scope;
+pub fn pass(
+    cache: &KvCache,
+    sink_first: u32,
+    heads: u32,
+    tokens: u32,
+    first_count: u32,
+    output_base: u32,
+    scope: PassScope,
+) {
+    let PassScope { quarter, face_row, preloaded, stats_stored, half, save_groups, span, spans, split_count } = scope;
     let quarters = cache.pieces;
     // Only 32 shards spread a cache (the 8-shard image has no split code).
     let split = SHARDS > TT_GPT_OSS_KV_HEADS && quarters > 1;
@@ -795,12 +909,18 @@ pub fn pass(cache: &KvCache, sink_first: u32, heads: u32, tokens: u32, first_cou
             rows = if rows > span_start { rows.min(span_end) - span_start } else { 0 };
         }
         count.push(if used { rows } else { 0 });
-        maximum.push(
-            if used { bf16_to_f32(rd16(TT_ATTENTION_SINK_L1_ADDR + (sink_first + rem(row, heads)) * 2)) } else { f32::MAX });
+        maximum.push(if used {
+            bf16_to_f32(rd16(TT_ATTENTION_SINK_L1_ADDR + (sink_first + rem(row, heads)) * 2))
+        } else {
+            f32::MAX
+        });
         denominator.push(if used && part == 0 && span == 0 { 1.0 } else { 0.0 }); // the sink's own term, exp(0)
     }
     let last_count = *count.at(total - 1);
-    stats_load(&maximum, &denominator, groups);
+    if !stats_stored {
+        stats_store(&maximum, &denominator, groups);
+    }
+    stats_load(groups);
     let mut chunk = 0;
     while chunk < last_count {
         let chunk_blocks = block_count(score_chunk_count(chunk, last_count));
@@ -837,20 +957,43 @@ pub fn pass(cache: &KvCache, sink_first: u32, heads: u32, tokens: u32, first_cou
             if chunk == 0 {
                 // The output rows accumulate from zero.
                 push(ZeroAcc {
-                    mode: ZeroMode::Face, dst_32b: true, revert: false, addr_mod: 0, index: OUTPUT_ROW / 16,
+                    mode: ZeroMode::Face,
+                    dst_32b: true,
+                    revert: false,
+                    addr_mod: 0,
+                    index: OUTPUT_ROW / 16,
                 });
                 push(ZeroAcc {
-                    mode: ZeroMode::Face, dst_32b: true, revert: false, addr_mod: 0, index: OUTPUT_ROW / 16 + 1,
+                    mode: ZeroMode::Face,
+                    dst_32b: true,
+                    revert: false,
+                    addr_mod: 0,
+                    index: OUTPUT_ROW / 16 + 1,
                 });
             }
             if !loaded {
                 // V's read (ID 1) runs behind K's (ID 0) during the scores; the chunk-start wait freed its buffer.
                 // After the first chunk, K's read was issued when the previous chunk's scores were done.
                 if chunk == 0 {
-                    load_blocks(cache, 0, quarter, span_block, chunk_blocks, TT_ATTENTION_KEY_CHUNK_L1_ADDR, id::BLOCKING);
+                    load_blocks(
+                        cache,
+                        0,
+                        quarter,
+                        span_block,
+                        chunk_blocks,
+                        TT_ATTENTION_KEY_CHUNK_L1_ADDR,
+                        id::BLOCKING,
+                    );
                 }
-                load_blocks(cache, cache.value_offset, quarter, span_block + chunk / TT_ATTENTION_BLOCK_TOKENS,
-                            chunk_blocks, TT_ATTENTION_VALUE_CHUNK_L1_ADDR, id::SECOND);
+                load_blocks(
+                    cache,
+                    cache.value_offset,
+                    quarter,
+                    span_block + chunk / TT_ATTENTION_BLOCK_TOKENS,
+                    chunk_blocks,
+                    TT_ATTENTION_VALUE_CHUNK_L1_ADDR,
+                    id::SECOND,
+                );
                 noc::wait_id(id::BLOCKING, 0);
             }
             // Rows end in order, so the first row's full blocks are every row's.
@@ -870,8 +1013,15 @@ pub fn pass(cache: &KvCache, sink_first: u32, heads: u32, tokens: u32, first_cou
                 // The chunk's last scores are done with its keys: the next chunk's (ID 0) arrive during the softmax
                 // and P.V.
                 tensix::wait(WAIT_UNPACK0);
-                load_blocks(cache, 0, quarter, span_block + next / TT_ATTENTION_BLOCK_TOKENS,
-                            block_count(score_chunk_count(next, last_count)), TT_ATTENTION_KEY_CHUNK_L1_ADDR, id::BLOCKING);
+                load_blocks(
+                    cache,
+                    0,
+                    quarter,
+                    span_block + next / TT_ATTENTION_BLOCK_TOKENS,
+                    block_count(score_chunk_count(next, last_count)),
+                    TT_ATTENTION_KEY_CHUNK_L1_ADDR,
+                    id::BLOCKING,
+                );
             }
             softmax(stats, chunk_count, second);
             second = pair;
@@ -933,10 +1083,17 @@ pub fn pass(cache: &KvCache, sink_first: u32, heads: u32, tokens: u32, first_cou
 /// cache piece in DRAM.
 pub fn write_cache_slice(piece: Dram, values: u32, piece_block: u32, row: u32, tile: u32, l1: u32) {
     const SLICE_BYTES: u32 = TT_MVMUL_TILE_DIM * 2;
-    noc::write_async(piece.coord,
-                     piece.addr + values + piece_block * TT_ATTENTION_KEY_BLOCK_BYTES + tile * TT_ATTENTION_KEY_FACE_BYTES +
-                         row % TT_ATTENTION_BLOCK_TOKENS * SLICE_BYTES,
-                     l1, SLICE_BYTES, false);
+    noc::write_async(
+        piece.coord,
+        piece.addr
+            + values
+            + piece_block * TT_ATTENTION_KEY_BLOCK_BYTES
+            + tile * TT_ATTENTION_KEY_FACE_BYTES
+            + row % TT_ATTENTION_BLOCK_TOKENS * SLICE_BYTES,
+        l1,
+        SLICE_BYTES,
+        true,
+    );
 }
 
 /// Row `row`'s whole key or value head (its four slices, contiguous at `l1_base`) into its cache piece.
@@ -957,10 +1114,16 @@ fn projection_blocks(shard: u32) -> (u32, u32) {
 fn output_read_ahead(desc: &LayerDesc, shard: u32) -> Ahead {
     let (first_block, block_count) = projection_blocks(shard);
     let offset = first_block * TT_MVMUL_TILE_DIM * 4;
-    matvec::bf16_bias_read_ahead(Format::Fp32, desc.attention_output_bias.get().offset(offset), block_count,
-                                 TT_MOE_PROJECTED_L1_ADDR + offset);
-    matvec::bf16_read_ahead(&Next { weight: desc.attention_output_weight.get(), blocks: block_count },
-                            TT_GPT_OSS_QUERY_WIDTH)
+    matvec::bf16_bias_read_ahead(
+        Format::Fp32,
+        desc.attention_output_bias.get().offset(offset),
+        block_count,
+        TT_MOE_PROJECTED_L1_ADDR + offset,
+    );
+    matvec::bf16_read_ahead(
+        &Next { weight: desc.attention_output_weight.get(), blocks: block_count },
+        TT_GPT_OSS_QUERY_WIDTH,
+    )
 }
 
 /// This shard's blocks of the output projection over the gathered attention output, onto its bias (FP32, the
@@ -968,8 +1131,17 @@ fn output_read_ahead(desc: &LayerDesc, shard: u32) -> Ahead {
 pub fn output_projection(weight: Dram, bias: Dram, shard: u32, ahead: Ahead) {
     let (first_block, block_count) = projection_blocks(shard);
     let offset = first_block * TT_MVMUL_TILE_DIM * 4;
-    let _ = matvec::bf16_bias_dram(Format::Fp32, weight, bias.offset(offset), TT_GPT_OSS_QUERY_WIDTH, block_count,
-                                   TT_MOE_PROJECTED_L1_ADDR + offset, TT_ATTENTION_OUT_L1_ADDR, ahead, None);
+    let _ = matvec::bf16_bias_dram(
+        Format::Fp32,
+        weight,
+        bias.offset(offset),
+        TT_GPT_OSS_QUERY_WIDTH,
+        block_count,
+        TT_MOE_PROJECTED_L1_ADDR + offset,
+        TT_ATTENTION_OUT_L1_ADDR,
+        ahead,
+        None,
+    );
 }
 
 /// This shard's part of attention: `query_heads` query heads from query_head_first (all of one KV head), and its
@@ -1036,30 +1208,74 @@ fn inputs(desc: &LayerDesc, cache_mask: u32, position: u32, a: &AttentionShard, 
     // Q reads K's first strips as it finishes, and K V's (their biases were read with Q's: norm()).
     let k_next = Next { weight: k_weight, blocks: kv_blocks };
     let v_next = Next { weight: v_weight, blocks: kv_blocks };
-    let ahead = matvec::bf16_bias_dram(Format::Fp32, desc.query_weight.get(), q_bias, TT_GPT_OSS_DIM,
-                                       a.q_end - a.q_start, TT_ATTENTION_QUERY_F32_L1_ADDR, TT_MVMUL_B_L1_ADDR,
-                                       q_ahead, if q_ahead.count != 0 { Some(&k_next) } else { None });
+    let ahead = matvec::bf16_bias_dram(
+        Format::Fp32,
+        desc.query_weight.get(),
+        q_bias,
+        TT_GPT_OSS_DIM,
+        a.q_end - a.q_start,
+        TT_ATTENTION_QUERY_F32_L1_ADDR,
+        TT_MVMUL_B_L1_ADDR,
+        q_ahead,
+        if q_ahead.count != 0 { Some(&k_next) } else { None },
+    );
     profile::stage(TT_PROFILE_QKV);
-    rope(TT_ATTENTION_QUERY_F32_L1_ADDR, TT_ATTENTION_QUERY_L1_ADDR + a.piece * query_slice, a.query_heads, true, 1,
-         TT_ROPE_COS_L1_ADDR, 0, 0);
+    rope(
+        TT_ATTENTION_QUERY_F32_L1_ADDR,
+        TT_ATTENTION_QUERY_L1_ADDR + a.piece * query_slice,
+        a.query_heads,
+        true,
+        1,
+        TT_ROPE_COS_L1_ADDR,
+        0,
+        0,
+    );
     profile::stage(TT_PROFILE_ROPE);
     let key_piece = TT_ATTENTION_KEY_F32_L1_ADDR + a.piece * TT_MVMUL_TILE_DIM * 4;
     let value_piece = TT_ATTENTION_VALUE_L1_ADDR + a.piece * TT_MVMUL_TILE_DIM * 2;
-    let ahead = matvec::bf16_bias_dram(Format::Fp32, k_weight, k_bias, TT_GPT_OSS_DIM, kv_blocks, key_piece,
-                                       TT_MVMUL_B_L1_ADDR, ahead, if ahead.count != 0 { Some(&v_next) } else { None });
+    let ahead = matvec::bf16_bias_dram(
+        Format::Fp32,
+        k_weight,
+        k_bias,
+        TT_GPT_OSS_DIM,
+        kv_blocks,
+        key_piece,
+        TT_MVMUL_B_L1_ADDR,
+        ahead,
+        if ahead.count != 0 { Some(&v_next) } else { None },
+    );
     profile::stage(TT_PROFILE_QKV);
-    let _ = matvec::bf16_bias_dram(Format::Bf16, v_weight, v_bias, TT_GPT_OSS_DIM, kv_blocks, value_piece,
-                                   TT_MVMUL_B_L1_ADDR, ahead, None);
+    let _ = matvec::bf16_bias_dram(
+        Format::Bf16,
+        v_weight,
+        v_bias,
+        TT_GPT_OSS_DIM,
+        kv_blocks,
+        value_piece,
+        TT_MVMUL_B_L1_ADDR,
+        ahead,
+        None,
+    );
     profile::stage(TT_PROFILE_QKV);
     if a.kv_group > 1 {
         // The pieces, then one barrier.
         if cache.pieces > 1 {
             mesh::group_send(TT_ATTENTION_QUERY_L1_ADDR, a.piece * query_slice, query_slice, a.group_first, a.kv_group);
         }
-        mesh::group_send(TT_ATTENTION_KEY_F32_L1_ADDR, a.piece * TT_MVMUL_TILE_DIM * 4, TT_MVMUL_TILE_DIM * 4,
-                         a.group_first, a.kv_group);
-        mesh::group_range(TT_ATTENTION_VALUE_L1_ADDR, a.piece * TT_MVMUL_TILE_DIM * 2, TT_MVMUL_TILE_DIM * 2,
-                          a.group_first, a.kv_group);
+        mesh::group_send(
+            TT_ATTENTION_KEY_F32_L1_ADDR,
+            a.piece * TT_MVMUL_TILE_DIM * 4,
+            TT_MVMUL_TILE_DIM * 4,
+            a.group_first,
+            a.kv_group,
+        );
+        mesh::group_range(
+            TT_ATTENTION_VALUE_L1_ADDR,
+            a.piece * TT_MVMUL_TILE_DIM * 2,
+            TT_MVMUL_TILE_DIM * 2,
+            a.group_first,
+            a.kv_group,
+        );
     }
     rope(TT_ATTENTION_KEY_F32_L1_ADDR, TT_ATTENTION_KEY_L1_ADDR, 1, false, 1, TT_ROPE_COS_L1_ADDR, 0, 0);
     profile::stage(TT_PROFILE_ROPE);
@@ -1235,8 +1451,18 @@ pub fn prefill_partner_wait(sequence: u32, helper: u32) {
 /// barrier after the batch's cache rows came first.
 #[allow(clippy::too_many_arguments)]
 #[cold]
-fn partner_attention_post(desc: u32, tokens: u32, first: u32, end: u32, first_count: u32, sink_first: u32,
-                          helper: u32, span: u32, spans: u32, split_count: u32) -> u32 {
+fn partner_attention_post(
+    desc: u32,
+    tokens: u32,
+    first: u32,
+    end: u32,
+    first_count: u32,
+    sink_first: u32,
+    helper: u32,
+    span: u32,
+    spans: u32,
+    split_count: u32,
+) -> u32 {
     use prefill_word::attention as w;
     prefill_partner_words(helper);
     task_word(prefill_word::KIND, Kind::Attention as u32);
@@ -1249,8 +1475,13 @@ fn partner_attention_post(desc: u32, tokens: u32, first: u32, end: u32, first_co
     task_word(w::SPAN, span);
     task_word(w::SPANS, spans);
     task_word(w::SPLIT_COUNT, split_count);
-    prefill_partner_send(w::SPLIT_COUNT, split_count, faces(first * GROUP),
-                         (end - first) * TT_ATTENTION_QUERY_FACE_BYTES, helper)
+    prefill_partner_send(
+        w::SPLIT_COUNT,
+        split_count,
+        faces(first * GROUP),
+        (end - first) * TT_ATTENTION_QUERY_FACE_BYTES,
+        helper,
+    )
 }
 
 /// On a helper: the task's tokens first..end for its shard's quarter (the shard's piece), their saves into the
@@ -1269,9 +1500,23 @@ pub fn partner_attention(task: u32, worker: u32) {
     Sinks::read(desc).wait();
     let row_bytes = GROUP * TT_GPT_OSS_HEAD_SIZE * 2;
     let output = if SHARDS <= TT_GPT_OSS_KV_HEADS { TT_PREFILL_ATTENTION_OUT_L1_ADDR + kept * row_bytes } else { 0 };
-    pass(&cache, word(w::SINK_FIRST), GROUP, end - kept, word(w::FIRST_COUNT) + kept, output,
-         PassScope { quarter, face_row: kept * GROUP, save_groups: tokens, span: word(w::SPAN), spans: word(w::SPANS),
-                     split_count: word(w::SPLIT_COUNT), ..PassScope::default() });
+    pass(
+        &cache,
+        word(w::SINK_FIRST),
+        GROUP,
+        end - kept,
+        word(w::FIRST_COUNT) + kept,
+        output,
+        PassScope {
+            quarter,
+            face_row: kept * GROUP,
+            save_groups: tokens,
+            span: word(w::SPAN),
+            spans: word(w::SPANS),
+            split_count: word(w::SPLIT_COUNT),
+            ..PassScope::default()
+        },
+    );
     if word(w::SPANS) != 0 {
         return;
     }
@@ -1294,8 +1539,19 @@ pub fn partner_attention(task: u32, worker: u32) {
 /// group's tiles' coordinates (0 for this shard).
 #[allow(clippy::too_many_arguments)]
 #[cold]
-fn partner_combine_post(desc: u32, tokens: u32, first: u32, end: u32, first_count: u32, head_first: u32, heads: u32,
-                        output: u32, helper: u32, spans: u32, tile: u32) -> u32 {
+fn partner_combine_post(
+    desc: u32,
+    tokens: u32,
+    first: u32,
+    end: u32,
+    first_count: u32,
+    head_first: u32,
+    heads: u32,
+    output: u32,
+    helper: u32,
+    spans: u32,
+    tile: u32,
+) -> u32 {
     use prefill_word::combine as w;
     prefill_partner_words(helper);
     task_word(prefill_word::KIND, if spans != 0 { Kind::CombineSpans } else { Kind::Combine } as u32);
@@ -1347,8 +1603,16 @@ pub fn partner_combine(task: u32, worker: u32) {
     }
     noc::wait_id(id::BLOCKING, 0);
     for token in first..end {
-        combine(token, tokens, word(w::FIRST_COUNT) + token, quarters, 0, word(w::HEAD_FIRST), heads,
-                word(w::OUTPUT) + token * row_bytes);
+        combine(
+            token,
+            tokens,
+            word(w::FIRST_COUNT) + token,
+            quarters,
+            0,
+            word(w::HEAD_FIRST),
+            heads,
+            word(w::OUTPUT) + token * row_bytes,
+        );
     }
     let output = word(w::OUTPUT) + first * row_bytes;
     noc::write_async(worker, output, output, (end - first) * row_bytes, false);
@@ -1359,8 +1623,19 @@ pub fn partner_combine(task: u32, worker: u32) {
 /// the quarters' (span_save), each from the tile holding it (coordinates at `table`, one a span; 0 means `worker`).
 /// This tile's own span moves first, so span 0's read can't overwrite it.
 #[allow(clippy::too_many_arguments)]
-fn spans_read(first: u32, end: u32, tokens: u32, first_count: u32, quarter: u32, quarters: u32, spans: u32, tile: u32,
-              own: u32, table: u32, worker: u32) {
+fn spans_read(
+    first: u32,
+    end: u32,
+    tokens: u32,
+    first_count: u32,
+    quarter: u32,
+    quarters: u32,
+    spans: u32,
+    tile: u32,
+    own: u32,
+    table: u32,
+    worker: u32,
+) {
     let split_rows = quarter_rows(first_count + tokens - 1, quarter, quarters);
     let rows = quarter_rows(first_count + end - 1, quarter, quarters);
     let bytes = (end - first) * TT_ATTENTION_PARTIAL_BYTES;
@@ -1375,8 +1650,13 @@ fn spans_read(first: u32, end: u32, tokens: u32, first_count: u32, quarter: u32,
                 let source = if source != 0 { source } else { worker };
                 let mut done = 0;
                 while done < bytes {
-                    noc::read_async(id::BLOCKING, source, save + done, into + done,
-                                    (bytes - done).min(TT_NOC_MAX_BULK_BYTES));
+                    noc::read_async(
+                        id::BLOCKING,
+                        source,
+                        save + done,
+                        into + done,
+                        (bytes - done).min(TT_NOC_MAX_BULK_BYTES),
+                    );
                     done += TT_NOC_MAX_BULK_BYTES;
                 }
             }
@@ -1398,13 +1678,35 @@ pub fn partner_combine_spans(task: u32, worker: u32) {
     let end = word(w::END);
     let quarters = KvCache::of(LayerDesc::at(word(prefill_word::DESC))).pieces;
     let quarter = if quarters > 1 { mesh::shard_index() % (SHARDS / TT_GPT_OSS_KV_HEADS).max(1) } else { 0 };
-    spans_read(first, end, tokens, word(w::FIRST_COUNT), quarter, quarters, word(w::SPANS), word(w::TILE),
-               mesh::shard_index() / TT_MAX_GLOBAL_SHARDS, TT_L1_PREFILL_TASK_ADDR + w::COORDS * 4, worker);
+    spans_read(
+        first,
+        end,
+        tokens,
+        word(w::FIRST_COUNT),
+        quarter,
+        quarters,
+        word(w::SPANS),
+        word(w::TILE),
+        mesh::shard_index() / TT_MAX_GLOBAL_SHARDS,
+        TT_L1_PREFILL_TASK_ADDR + w::COORDS * 4,
+        worker,
+    );
     let row_bytes = word(w::HEADS) * TT_GPT_OSS_HEAD_SIZE * 2;
     for token in first..end {
-        combine_spans(token, tokens, word(w::FIRST_COUNT) + token, word(w::FIRST_COUNT) + tokens - 1, quarter, quarters,
-                      word(w::SPANS), word(w::HEAD_FIRST), word(w::HEADS), word(w::OUTPUT) + token * row_bytes,
-                      token - first, end - first);
+        combine_spans(
+            token,
+            tokens,
+            word(w::FIRST_COUNT) + token,
+            word(w::FIRST_COUNT) + tokens - 1,
+            quarter,
+            quarters,
+            word(w::SPANS),
+            word(w::HEAD_FIRST),
+            word(w::HEADS),
+            word(w::OUTPUT) + token * row_bytes,
+            token - first,
+            end - first,
+        );
     }
     if quarters > 1 {
         let save = save_addr(first, quarter, tokens);
@@ -1423,8 +1725,16 @@ pub fn partner_combine_spans(task: u32, worker: u32) {
 /// A span split's combines (tokens): token group g's tokens split over its tiles g x spans.., each tile combining its
 /// share's spans; this shard its share of group 0's, the helpers theirs (partner_combine_spans).
 #[allow(clippy::too_many_arguments)]
-fn tokens_spans(desc: u32, pieces: u32, tokens: u32, first_count: u32, output_base: u32, a: &AttentionShard,
-                spans: u32, groups: u32) {
+fn tokens_spans(
+    desc: u32,
+    pieces: u32,
+    tokens: u32,
+    first_count: u32,
+    output_base: u32,
+    a: &AttentionShard,
+    spans: u32,
+    groups: u32,
+) {
     let mut upper = [0u32; TT_MAX_HELPERS as usize];
     let quarter = if pieces > 1 { a.piece } else { 0 };
     let head_first = a.query_head_first % GROUP;
@@ -1436,8 +1746,19 @@ fn tokens_spans(desc: u32, pieces: u32, tokens: u32, first_count: u32, output_ba
         let first = group_first + div(rem(tile, spans) * size + spans - 1, spans);
         let end = group_first + div((rem(tile, spans) + 1) * size + spans - 1, spans);
         *upper.at_mut(helper) = if g < groups && first < end {
-            partner_combine_post(desc, tokens, first, end, first_count, head_first, a.query_heads, output_base, helper,
-                                 spans, g * spans)
+            partner_combine_post(
+                desc,
+                tokens,
+                first,
+                end,
+                first_count,
+                head_first,
+                a.query_heads,
+                output_base,
+                helper,
+                spans,
+                g * spans,
+            )
         } else {
             0
         };
@@ -1445,8 +1766,20 @@ fn tokens_spans(desc: u32, pieces: u32, tokens: u32, first_count: u32, output_ba
     let mine = div(div(tokens + groups - 1, groups) + spans - 1, spans);
     spans_read(0, mine, tokens, first_count, quarter, pieces, spans, 0, 0, TT_L1_HELPER_COORD_ADDR - 4, 0);
     for token in 0..mine {
-        combine_spans(token, tokens, first_count + token, first_count + tokens - 1, quarter, pieces, spans, head_first,
-                      a.query_heads, output_base + token * a.query_slice(), token, mine);
+        combine_spans(
+            token,
+            tokens,
+            first_count + token,
+            first_count + tokens - 1,
+            quarter,
+            pieces,
+            spans,
+            head_first,
+            a.query_heads,
+            output_base + token * a.query_slice(),
+            token,
+            mine,
+        );
     }
     for helper in 0..prefill_helpers() {
         prefill_partner_wait(*upper.at(helper), helper);
@@ -1463,8 +1796,15 @@ fn tokens_spans(desc: u32, pieces: u32, tokens: u32, first_count: u32, output_ba
 /// batch's quarter holds enough runs (spans), prefill splits the quarter's positions instead: the tiles become token
 /// groups of `spans` tiles, each tile attends its group's tokens over its span, and the group's tiles then combine the
 /// spans of their share of its tokens (tokens_spans), as the quarter's results across chips.
-pub fn tokens(desc: &LayerDesc, sinks: Sinks, tokens: u32, first_count: u32, output_base: u32, a: &AttentionShard,
-              helped: bool) {
+pub fn tokens(
+    desc: &LayerDesc,
+    sinks: Sinks,
+    tokens: u32,
+    first_count: u32,
+    output_base: u32,
+    a: &AttentionShard,
+    helped: bool,
+) {
     let desc_addr = desc.addr();
     let cache = KvCache::of(desc);
     let tiles = if helped { 1 } else { 1 + prefill_helpers() };
@@ -1505,12 +1845,32 @@ pub fn tokens(desc: &LayerDesc, sinks: Sinks, tokens: u32, first_count: u32, out
         };
     }
     if one {
-        pass(&cache, a.query_head_first, a.query_heads, kept, first_count, output_base,
-             PassScope { save_groups: tokens, spans: split, split_count, ..PassScope::default() });
+        pass(
+            &cache,
+            a.query_head_first,
+            a.query_heads,
+            kept,
+            first_count,
+            output_base,
+            PassScope { save_groups: tokens, spans: split, split_count, ..PassScope::default() },
+        );
     } else {
-        pass(&cache, sink_first, GROUP, kept, first_count, 0,
-             PassScope { quarter: a.piece, half: halves, save_groups: tokens, spans: split, split_count,
-                         ..PassScope::default() });
+        pass(
+            &cache,
+            sink_first,
+            GROUP,
+            kept,
+            first_count,
+            0,
+            PassScope {
+                quarter: a.piece,
+                half: halves,
+                save_groups: tokens,
+                spans: split,
+                split_count,
+                ..PassScope::default()
+            },
+        );
     }
     if helper {
         wait_equal(TT_L1_HELPER_DONE_ADDR, sequence);
@@ -1528,15 +1888,31 @@ pub fn tokens(desc: &LayerDesc, sinks: Sinks, tokens: u32, first_count: u32, out
     // arrival. A peer's next results can't come early: every peer first waits at an output gather for this shard's
     // outputs, each packed after the combine read the results. Nor can the helper's: its next task follows the next
     // combine.
-    mesh::group_range(TT_ATTENTION_OUTPUT_SAVE_L1_ADDR, (a.piece << halves) * tokens * TT_ATTENTION_PARTIAL_BYTES,
-                      if helper { 2 } else { 1 } * tokens * TT_ATTENTION_PARTIAL_BYTES, a.group_first, a.kv_group);
+    mesh::group_range(
+        TT_ATTENTION_OUTPUT_SAVE_L1_ADDR,
+        (a.piece << halves) * tokens * TT_ATTENTION_PARTIAL_BYTES,
+        if helper { 2 } else { 1 } * tokens * TT_ATTENTION_PARTIAL_BYTES,
+        a.group_first,
+        a.kv_group,
+    );
     // Each helper combines an even share of the tokens, this shard the first.
     let share = |tile: u32| div(tile * tokens + tiles - 1, tiles);
     for h in 0..tiles - 1 {
         let (first, end) = (share(1 + h), share(2 + h));
         *upper.at_mut(h) = if first < end {
-            partner_combine_post(desc_addr, tokens, first, end, first_count, head_first, a.query_heads, output_base, h,
-                                 0, 0)
+            partner_combine_post(
+                desc_addr,
+                tokens,
+                first,
+                end,
+                first_count,
+                head_first,
+                a.query_heads,
+                output_base,
+                h,
+                0,
+                0,
+            )
         } else {
             0
         };
@@ -1569,7 +1945,7 @@ pub fn helper() -> ! {
         if rd32(TASK) != prefill_done {
             prefill_done = rd32(TASK);
             fence(); // the task's other words arrived before its sequence number
-            crate::passes::partner_task();
+            crate::prefill::passes::partner_task();
             continue;
         }
         done = rd32(task + 12);
@@ -1580,9 +1956,9 @@ pub fn helper() -> ! {
         // the quarter's piece.
         let mut cache = KvCache::of(desc);
         let count = rd32(task + 4);
-        cache.piece.at_mut(quarter).addr +=
-            first_half_rows(quarter_rows(count, quarter, cache.pieces)) / TT_ATTENTION_BLOCK_TOKENS
-                * TT_ATTENTION_KEY_BLOCK_BYTES;
+        cache.piece.at_mut(quarter).addr += first_half_rows(quarter_rows(count, quarter, cache.pieces))
+            / TT_ATTENTION_BLOCK_TOKENS
+            * TT_ATTENTION_KEY_BLOCK_BYTES;
         pass(&cache, rd32(task + 8), GROUP, 1, count, 0, PassScope { quarter, half: 2, ..PassScope::default() });
         noc::write_async(shard, save, save, TT_ATTENTION_PARTIAL_BYTES, false);
         noc::wait_id(id::BLOCKING, 0);
@@ -1621,12 +1997,31 @@ pub fn phase(desc: &LayerDesc, cache_mask: u32, position: u32, count: u32, q_ahe
 pub fn norm(desc: &LayerDesc) -> Ahead {
     let a = AttentionShard::get();
     let q = Next { weight: desc.query_weight.get(), blocks: a.q_end - a.q_start };
-    matvec::bf16_bias_read_ahead(Format::Fp32, desc.query_bias.get().offset(a.q_start * TT_MVMUL_TILE_DIM * 4),
-                                 a.q_end - a.q_start, TT_ATTENTION_QUERY_F32_L1_ADDR);
-    matvec::bf16_bias_read_ahead(Format::Fp32, desc.key_bias.get().offset(a.kv_start * TT_MVMUL_TILE_DIM * 4),
-                                 a.kv_end - a.kv_start, TT_ATTENTION_KEY_F32_L1_ADDR + a.piece * TT_MVMUL_TILE_DIM * 4);
-    matvec::bf16_bias_read_ahead(Format::Bf16, desc.value_bias.get().offset(a.kv_start * TT_MVMUL_TILE_DIM * 2),
-                                 a.kv_end - a.kv_start, TT_ATTENTION_VALUE_L1_ADDR + a.piece * TT_MVMUL_TILE_DIM * 2);
-    norm::rms_norm_to_bf16(TT_MOE_RESIDUAL_L1_ADDR, desc.attention_norm.get(), TT_MVMUL_B_L1_ADDR,
-                           TT_RMS_SCALAR_L1_ADDR, Some(&q), false, TT_RMS_WEIGHT_L1_ADDR)
+    matvec::bf16_bias_read_ahead(
+        Format::Fp32,
+        desc.query_bias.get().offset(a.q_start * TT_MVMUL_TILE_DIM * 4),
+        a.q_end - a.q_start,
+        TT_ATTENTION_QUERY_F32_L1_ADDR,
+    );
+    matvec::bf16_bias_read_ahead(
+        Format::Fp32,
+        desc.key_bias.get().offset(a.kv_start * TT_MVMUL_TILE_DIM * 4),
+        a.kv_end - a.kv_start,
+        TT_ATTENTION_KEY_F32_L1_ADDR + a.piece * TT_MVMUL_TILE_DIM * 4,
+    );
+    matvec::bf16_bias_read_ahead(
+        Format::Bf16,
+        desc.value_bias.get().offset(a.kv_start * TT_MVMUL_TILE_DIM * 2),
+        a.kv_end - a.kv_start,
+        TT_ATTENTION_VALUE_L1_ADDR + a.piece * TT_MVMUL_TILE_DIM * 2,
+    );
+    norm::rms_norm_to_bf16(
+        TT_MOE_RESIDUAL_L1_ADDR,
+        desc.attention_norm.get(),
+        TT_MVMUL_B_L1_ADDR,
+        TT_RMS_SCALAR_L1_ADDR,
+        Some(&q),
+        false,
+        TT_RMS_WEIGHT_L1_ADDR,
+    )
 }

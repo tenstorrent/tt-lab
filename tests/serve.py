@@ -95,6 +95,10 @@ def test_connections(server):
     check(statuses(server.raw(b'NONSENSE\r\n\r\n')) == [400], 'request line')
     check(statuses(server.raw(b'GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n')) == [400], 'Content-Length')
     check(statuses(server.raw(b'GET / HTTP/1.1\r\nno colon\r\n\r\n')) == [400], 'header line')
+    check(statuses(server.raw(b'G\xffT /health HTTP/1.1\r\n\r\n')) == [400], 'method not a token')
+    check(statuses(server.raw(b'GET /h\xc3\xa9 HTTP/1.1\r\n\r\n')) == [400], 'target past ASCII')
+    check(statuses(server.raw(b'GET /health HTTP/1.1\r\nHost : x\r\n\r\n')) == [400], 'space before the colon')
+    check(statuses(server.raw(b'GET /health HTTP/1.1\r\nX-Note: \xff\r\n\r\n')) == [200], 'opaque field value')
     # A body that arrives in pieces, and Expect: 100-continue.
     with socket.create_connection(('127.0.0.1', server.port), timeout=30) as s:
         s.sendall(b'POST /v1/models HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n')
@@ -103,6 +107,19 @@ def test_connections(server):
         time.sleep(0.05)
         s.sendall(b'{}')
         check(s.recv(1000).startswith(b'HTTP/1.1 405'), 'body in pieces')
+    # One "100 Continue" a request, however long the client takes to send the body (the server wakes each second).
+    with socket.create_connection(('127.0.0.1', server.port), timeout=30) as s:
+        head = b'POST /v1/models HTTP/1.1\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n'
+        s.sendall(head)
+        time.sleep(2.5)
+        s.sendall(b'{}' + head)
+        time.sleep(1.5)
+        s.sendall(b'{}')
+        s.shutdown(socket.SHUT_WR)
+        raw = b''
+        while chunk := s.recv(65536):
+            raw += chunk
+        check(raw.count(b'100 Continue') == 2 and statuses(raw) == [100, 405, 100, 405], f'100-continue once: {raw!r}')
     # Clients that go away: mid-header, mid-body, and before reading the response.
     server.raw(b'GET /health HTTP/1.1\r\nHo', read=False)
     server.raw(b'POST /v1/models HTTP/1.1\r\nContent-Length: 10\r\n\r\n{', read=False)

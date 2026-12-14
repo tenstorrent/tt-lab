@@ -231,14 +231,21 @@ class Item:
 
 
 class Crate:
-    def __init__(self, src_dir, gen_dir, features, read):
-        """read(path) -> text: every source file comes through it (paths are the crate's own)."""
+    def __init__(self, src_dir, gen_dir, features, read, cfgs=(), externs=None, root_file='lib.rs'):
+        """read(path) -> text: every source file comes through it (paths are the crate's own). `features`: the cargo
+        features (`cfg(feature = "x")`); `cfgs`: the names set by `--cfg` (`cfg(x)`); `externs`: other crates this
+        one uses by name (name -> the path of their root file), each a root of its own (`crate::` inside one is
+        that crate), its items named `name::...`; `root_file`: this crate's root in src_dir."""
         self.src_dir, self.gen_dir, self.features, self.read = src_dir, gen_dir, set(features), read
+        self.cfgs = set(cfgs)
         self.types = {}  # fq name -> Item (struct or enum)
         self.fns = {}  # fq -> Item
         self.tensix_trait_fns = []  # tensix.rs's trait impls' functions (Writer's waits, Drop): checked, not compiled
-        self.root = self.load_module(None, 'crate', 'crate', src_dir + '/lib.rs')
-        for m in list(self.modules()):
+        self.externs = {}
+        for name, path in (externs or {}).items():
+            self.externs[name] = self.load_module(None, name, name, path)
+        self.root = self.load_module(None, 'crate', 'crate', src_dir + '/' + root_file)
+        for m in [m for r in [self.root, *self.externs.values()] for m in self.modules(r)]:
             for impl in m.impls:
                 self.add_impl(m, impl)
 
@@ -249,6 +256,12 @@ class Crate:
             if isinstance(it, Module):
                 yield from self.modules(it)
 
+    @staticmethod
+    def root_of(m):
+        while m.parent is not None:
+            m = m.parent
+        return m
+
     def file_path(self, parent_path, name, attrs):
         for text, _, _ in attrs:
             mm = re.match(r'path = "(.*)"', text)
@@ -257,22 +270,32 @@ class Crate:
                 if 'fw/gen/' in rel:  # _out/fw/gen/ (make.py's rustc rules)
                     return self.gen_dir + '/' + rel.split('fw/gen/')[1]
                 return parent_path.rsplit('/', 1)[0] + '/' + rel
-        return self.src_dir + '/' + name + '.rs'
+        return parent_path.rsplit('/', 1)[0] + '/' + name + '.rs'  # beside the file declaring it (its crate's directory)
 
     def load_module(self, parent, name, fq, path, items=None):
         m = Module(self, name, fq, path, parent)
         if items is None:
             tree = rs_parse.parse(self.read(path), path.rsplit('/', 1)[-1])
             items = tree.items
+            self.strip_cfg(tree)
         for item in items:
             self.add_item(m, item, path)
         return m
 
     def add_item(self, m, item, path):
         k = item.kind
+        if not self.cfg_ok(item.attrs, item):
+            return
+        if k == 'item_macro':
+            expand = MACRO_EXPANDERS.get(item.name)
+            if expand is None:
+                raise Refusal(f'{item.at()}: macro {item.name}! is outside the subset')
+            text = expand(' '.join(t[1] if t[0] != 'str' else t[1] for t in item.tokens[1:-1]))
+            for sub in rs_parse.parse(text, item.path).items:
+                sub.line = item.line
+                self.add_item(m, sub, path)
+            return
         if k == 'mod':
-            if not self.cfg_ok(item.attrs):
-                return
             if item.items is None:
                 sub = self.load_module(m, item.name, f'{m.fq}::{item.name}', self.file_path(path, item.name, item.attrs))
             else:
@@ -283,8 +306,6 @@ class Crate:
         elif k in ('fn', 'const', 'static', 'struct', 'enum', 'macro_rules', 'trait'):
             if k in ('trait', 'macro_rules') and item.path not in TRUSTED_FILES:
                 raise Refusal(f'{item.at()}: {k} items are outside the subset (the trusted layer only)')
-            if not self.cfg_ok(item.attrs):
-                return
             name = item.name
             if k == 'const' and name == '_':
                 m.items.setdefault('_', [])
@@ -304,22 +325,69 @@ class Crate:
                 self.fns[it.fq] = it
         elif k == 'impl':
             m.impls.append(item)
-        elif k in ('global_asm', 'extern_block'):
+        elif k in ('global_asm', 'extern_block', 'extern_crate'):
             pass  # boot code outside the replay (rs_parse.global_asm_item)
         elif k == 'type_alias':
             m.types[item.name] = Item('type_alias', item, m, f'{m.fq}::{item.name}')
         else:
             raise Refusal(f'{item.at()}: {k} items are outside the subset')
 
-    def cfg_ok(self, attrs):
-        for text, _, _ in attrs:
-            mm = re.match(r'cfg \( feature = "(\w+)" \)', text)
-            if mm and mm[1] not in self.features:
-                return False
-            mm = re.match(r'cfg \( not \( feature = "(\w+)" \) \)', text)
-            if mm and mm[1] in self.features:
-                return False
+    def strip_cfg(self, node):
+        """Drop the statements (and block tails) whose #[cfg(..)] is false, everywhere under `node`."""
+        if isinstance(node, Node):
+            if node.kind == 'block':
+                node.f['stmts'] = [st for st in node.stmts if self.cfg_ok(st.attrs, st)]
+                if node.tail is not None and not self.cfg_ok(node.tail_attrs, node.tail):
+                    node.f['tail'] = None
+            for v in node.f.values():
+                self.strip_cfg(v)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                self.strip_cfg(v)
+
+    def cfg_ok(self, attrs, node):
+        """Whether node's #[cfg(..)] attributes (attrs) all hold."""
+        for text, _, line in attrs:
+            at = f'{node.path.rsplit("/", 1)[-1]}:{line}'
+            if text.startswith('cfg_attr (') and rs_parse.is_cfg(text):
+                raise Refusal(f'{at}: #[{text}]: a cfg_attr applying a cfg is outside the subset')
+            try:
+                if text.startswith('cfg ( ') and text.endswith(' )') and not self.cfg_true(text[6:-2].split(' ')):
+                    return False
+            except Refusal as r:
+                raise Refusal(f'{at}: {r}') from None
         return True
+
+    def cfg_true(self, words):
+        """A cfg predicate (its tokens' texts): `feature = "x"`, a name, any(..), all(..), not(..)."""
+        pos = [0]
+
+        def pred():
+            w = words[pos[0]]
+            pos[0] += 1
+            if w in ('any', 'all', 'not') and pos[0] < len(words) and words[pos[0]] == '(':
+                pos[0] += 1
+                vals = []
+                while words[pos[0]] != ')':
+                    vals.append(pred())
+                    if words[pos[0]] == ',':
+                        pos[0] += 1
+                pos[0] += 1
+                return any(vals) if w == 'any' else all(vals) if w == 'all' else not vals[0]
+            if pos[0] < len(words) and words[pos[0]] == '=':
+                value = words[pos[0] + 1].strip('"')
+                pos[0] += 2
+                if w != 'feature':
+                    raise Refusal(f'cfg({w} = "{value}"): only features and names are known to the checker')
+                return value in self.features
+            if w in RUSTC_CFG_NAMES and w not in self.cfgs:
+                raise Refusal(f'cfg({w}): a name rustc may set itself; the checker is not told whether it is set')
+            return w in self.cfgs
+
+        result = pred()
+        if pos[0] != len(words):
+            raise Refusal(f'cfg({" ".join(words)}) is outside the subset')
+        return result
 
     def add_use(self, m, tree, prefix):
         if tree[0] == 'group':
@@ -353,6 +421,8 @@ class Crate:
                 return  # hw's: primitive
             raise Refusal(f'{impl.at()}: impl for {"::".join(ty[1])}')
         for item in impl.items:
+            if not self.cfg_ok(item.attrs, item):
+                continue
             if item.kind == 'fn':
                 it = Item('fn', item, m, f'{target.fq}::{item.name}', owner=target)
                 target.cache['impl'][item.name] = it
@@ -375,7 +445,7 @@ class Crate:
             return m
         head = segs[0]
         if head == 'crate':
-            return self.resolve_in(self.root, segs[1:], ns)
+            return self.resolve_in(self.root_of(m), segs[1:], ns)
         if head == 'self':
             return self.resolve_in(m, segs[1:], ns)
         if head == 'super':
@@ -385,6 +455,8 @@ class Crate:
         found = self.lookup(m, head, seen or set(), 'type' if len(segs) > 1 else ns)
         if found is None and len(segs) == 1:
             found = self.lookup(m, head, seen or set(), 'type' if ns == 'value' else 'value')
+        if found is None and head in self.externs:
+            found = self.externs[head]
         if found is None:
             if head in self.PRELUDE or head in INT or head in FLOAT:
                 return ('prim', '::'.join(segs))
@@ -518,8 +590,15 @@ def tensix_primitive(item, local):
     return 'tensix'
 
 
-# What a tensix.rs function may call besides tensix.rs's own: Tensix words and config, and the drop bomb.
-TENSIX_CALLS = {'push', 'cfg', 'forget', 'unwaited_tensix_work'}
+# Tensix instructions written outside the trusted layer that read or write L1 (the host model's, trusted_layer):
+# RAW_L1 maps an instruction to its unit by the default it starts from (`Unpacr::A`) or a literal field
+# (`'field'`: that field's name; a single entry: always that unit); RAW_L1_REFUSED touch L1 another way.
+RAW_L1 = {}
+RAW_L1_REFUSED = set()
+RAW_STALL = None  # the instruction that holds units until conditions are met (StallWait)
+# What a tensix.rs function may call besides tensix.rs's own (Tensix words and config): the host model's
+# (trusted_layer).
+TENSIX_CALLS = set()
 # Methods that load, store or wait whatever type they are on (Buf::get/set are BRISC's loads and stores), and methods
 # of integers a Tensix function may compute with.
 EFFECT_METHODS = {'get', 'set', 'wait', 'wait_fenced', 'load', 'store', 'trigger', 'wait_accepted', 'wr', 'rd'}
@@ -530,48 +609,53 @@ PURE_METHODS = {'min', 'max', 'div_ceil', 'wrapping_add', 'wrapping_sub', 'wrapp
                 'copied', 'sum', 'is_some', 'is_none', 'unwrap_or', 'map_or'}
 
 
-# What the trusted layer's functions are (hw.rs, tensix.rs): fq -> kind.
-PRIMITIVE_FNS = {
-    'crate::hw::rd32': 'rd32', 'crate::hw::wr32': 'wr32', 'crate::hw::rd16': 'rd16', 'crate::hw::wr16': 'wr16',
-    'crate::hw::rdf': 'rdf', 'crate::hw::wrf': 'wrf', 'crate::hw::fence': 'fence', 'crate::hw::fence_l1': 'fence_l1',
-    'crate::hw::push': 'tensix', 'crate::hw::cfg': 'cfg', 'crate::hw::wall_clock': 'wall_clock',
-    'crate::hw::stop': 'stop', 'crate::hw::div': 'div', 'crate::hw::rem': 'rem', 'crate::hw::swizzle': 'pure',
-    'crate::hw::at': 'at', 'crate::hw::wait_reached': 'wait_reached', 'crate::hw::wait_equal': 'wait_equal',
-    'crate::tensix::wait': 'tensix_wait_mask', 'crate::tensix::pack_row_groups': 'tensix_wait_if',
-    'crate::tensix::Queued::wait': 'tensix_wait', 'crate::tensix::Queued::wait_fenced': 'tensix_wait_fence',
-    # The typed jobs' footprints: an unpack reads its view, a pack writes its view, until the work is waited.
-    'crate::tensix::SfpuJob::unpack': 'tensix_reads', 'crate::tensix::SfpuJob::pack_block': 'tensix_writes',
-    'crate::tensix::SfpuJob::pack_vector': 'tensix_writes', 'crate::tensix::SfpuJob::unpack_values': 'tensix_reads',
-    'crate::tensix::SfpuJob::pack_pairs': 'tensix_writes', 'crate::tensix::AddJob::unpack': 'tensix_reads',
-    'crate::tensix::AddJob::add_onto': 'tensix_writes',
-    'crate::tensix::Placer::fp32': 'place4', 'crate::tensix::Placer::bf16': 'place2',
-    'crate::tensix::Arena::enter': 'arena_enter',
-    'crate::tensix::Buf::at': 'view_at', 'crate::tensix::Buf::at_mut': 'view_at',
-    'crate::tensix::Buf::all_mut': 'view_all', 'crate::tensix::Buf::addr': 'view_addr',
-    'crate::tensix::View::len': 'view_len', 'crate::tensix::Buf::get': 'view_get',
-    'crate::tensix::Buf::set': 'view_set',
-    'crate::tensix::Tensix::bfp8_matvec': 'matvec_bfp8', 'crate::tensix::Tensix::bf16_matvec': 'matvec_bf16',
-    'crate::tensix::Matvec::weights': 'matvec_weights', 'crate::tensix::TokenGroups::end': 'tensix_wait',
-    'crate::tensix::Matvec::begin': 'matvec_begin', 'crate::tensix::Matvec::block': 'matvec_block',
-    'crate::tensix::Matvec::token_groups': 'token_groups', 'crate::tensix::TokenGroups::block': 'groups_block',
-    'crate::hw::rd32_at': 'rd32_at', 'crate::hw::wr32_at': 'wr32_at', 'crate::hw::rd16_at': 'rd16_at',
-    'crate::hw::Rows::new': 'rows_new', 'crate::hw::Rows::push': 'rows_push', 'crate::hw::Rows::fill': 'rows_fill',
-    **{f'crate::hw::{name}': 'float' for name in ('fma', 'fnmsub', 'to_i32_rtne', 'bf16_to_f32', 'exp_approx',
-                                                  'recip_approx', 'rsqrt_approx')},
-}
-PRIMITIVE_MODULES = {'crate::isa': 'encoder', 'crate::sfpu': 'tensix_body'}
+# The trusted layer (hw.rs, tensix.rs, ...: its files are the checker's primitives, never compiled), as the host model
+# describes it (trusted_layer): fq -> what each of its functions is; the modules whose every function is one kind; the
+# macros, beyond the generic ones below, and what each is to the replay.
+PRIMITIVE_FNS = {}
+PRIMITIVE_MODULES = {}
 TRUSTED_FILES = rs_parse.TRUSTED_FILES
-# Macros: what each is to the replay.
-MACROS = {'tti': 'tensix', 'set_addr_mod': 'tensix', 'set_pack_addr_mod': 'tensix', 'unroll8': 'unroll8',
-          'cfg': 'cfg_flag', 'assert': 'assert', 'offset_of': 'offset_of'}
+# Bare cfg names rustc (or cargo) sets from the build rather than from --cfg; a crate's own names are false unless set.
+RUSTC_CFG_NAMES = {'debug_assertions', 'test', 'doc', 'doctest', 'miri', 'unix', 'windows', 'proc_macro', 'ub_checks',
+                   'overflow_checks', 'contract_checks', 'target_thread_local', 'fmt_debug', 'panic',
+                   'relocation_model', 'sanitize', 'emscripten_wasm_eh', 'clippy', 'rustfmt'}
+MACROS = {'cfg': 'cfg_flag', 'assert': 'assert', 'offset_of': 'offset_of', 'line': 'line'}
+
+
+# Macros the host model expands as text (name -> fn(token text) -> Rust source): an item macro's items, or an
+# expression macro's expression, parsed and compiled as written there.
+MACRO_EXPANDERS = {}
+
+
+def trusted_layer(files, fns, modules, macros, tensix_calls, expanders=None, raw_l1=None, raw_l1_refused=(),
+                  raw_stall=None):
+    """The host model's trusted layer: its file names, functions (fq -> kind), modules (fq -> kind), macros (name ->
+    kind), the calls a Tensix function of it may make, and the macros it expands (name -> fn(text) -> source)."""
+    TRUSTED_FILES.update(files)
+    PRIMITIVE_FNS.update(fns)
+    PRIMITIVE_MODULES.update(modules)
+    MACROS.update(macros)
+    TENSIX_CALLS.update(tensix_calls)
+    RAW_L1.update(raw_l1 or {})
+    RAW_L1_REFUSED.update(raw_l1_refused)
+    global RAW_STALL
+    if raw_stall is not None:  # a second crate's trusted layer keeps the first's
+        RAW_STALL = raw_stall
+    for name, expand in (expanders or {}).items():
+        MACRO_EXPANDERS[name] = expand
+        MACROS[name] = 'expand'
 
 
 class Compiler:
-    def __init__(self, crate, sites):
+    def __init__(self, crate, sites, overflow_checks=False):
         self.crate = crate
         self.sites = sites  # list of 'file:line' strings, indexed by the generated code
+        # A debug build's arithmetic: a plain `+ - *` that overflows, or a shift by the width or more, is a panic (the
+        # replays); without, they wrap as the firmware's release build runs them (rs_run's cases, rustc's semantics).
+        self.overflow_checks = overflow_checks
         self.fns = {}  # Item -> Fn
         self.tensix_names = None  # tensix.rs's function names (tensix_primitive)
+        self.base_setter_names = None  # tensix.rs's functions that write an L1 base register (base_setters)
         self.lines = []
         self.pending = []
         self.consts = {}  # Item -> python global name
@@ -595,6 +679,7 @@ class Compiler:
         self.int_hints, self.hint_log, self.int_local_key = {}, {}, {}
         self.first_pass = False
         self.closure_hints = {}  # id(closure node) -> its parameters' types, from the adapter it is passed to
+        self.whole_maps = set()  # id(method node) of an iterator `.map` whose every element is consumed in order
 
     # Names.
     def fresh(self, base='t'):
@@ -724,6 +809,18 @@ class Compiler:
             return self.align_of(t[1], node)
         return 4
 
+    @staticmethod
+    def uses_const_generic(e, scope):
+        """Does expression e name a const generic parameter of the function being compiled?"""
+        if isinstance(e, Node):
+            if e.kind == 'path' and len(e.segments) == 1:
+                entry = scope.get(e.segments[0])
+                return entry is not None and entry[0].startswith('cg_')
+            return any(Compiler.uses_const_generic(v, scope) for v in e.f.values())
+        if isinstance(e, (list, tuple)):
+            return any(Compiler.uses_const_generic(v, scope) for v in e)
+        return False
+
     def const_int(self, e, node, scope=None):
         v = self.eval_const_expr(e, node, scope=scope)
         if not isinstance(v, int):
@@ -842,6 +939,10 @@ class Compiler:
                 elif n.kind == 'while' and self.is_spin(n):
                     found = True
                     return
+                elif n.kind == 'macro' and MACROS.get(n.segs[-1]) == 'tensix' and n.path not in TRUSTED_FILES and \
+                        next((t[1] for t in n.tokens[1:-1] if t[1][:1].isupper()), None) in (*RAW_L1, RAW_STALL):
+                    found = True  # a raw unpack or pack: its footprint
+                    return
                 elif n.kind == 'path':
                     target = self.crate.resolve(m, n.segments)
                     if isinstance(target, Item) and target.kind == 'fn' and self.fn_effect(target):
@@ -862,7 +963,7 @@ class Compiler:
             if prim:
                 return prim not in ('pure', 'float', 'encoder', 'tensix', 'tensix_body', 'div', 'rem', 'stop', 'place4',
                                     'place2', 'arena_enter', 'view_at', 'view_all', 'view_addr', 'view_len',
-                                    'matvec_bfp8', 'matvec_bf16', 'matvec_weights')
+                                    'matvec_bfp8', 'matvec_bf16', 'matvec_weights', 'nop')
             return self.fn_effect(target)
         return False
 
@@ -890,12 +991,12 @@ class Compiler:
         return self.tensix_names
 
     def is_spin(self, n):
-        """A wait loop: `while COND {}` or `while COND { fence(); }`."""
+        """A wait loop: `while COND {}`, or with `fence();` or `pause();` (a hint) in its body."""
         if any(c[0] != 'expr' for c in n.cond):
             return False
         for s in n.body.stmts:
             if not (s.kind == 'expr_stmt' and s.expr.kind == 'call' and s.expr.func.kind == 'path' and
-                    s.expr.func.segments[-1] == 'fence' and not s.expr.args):
+                    s.expr.func.segments[-1] in ('fence', 'pause') and not s.expr.args):
                 return False
         return n.body.tail is None
 
@@ -1047,13 +1148,12 @@ class Compiler:
             t = t or it
             # Keyed by place, not node identity: a macro body (unroll8!) is re-parsed each time it is compiled.
             key = (s.path, s.line, s.pat.name if s.pat.kind == 'p_bind' else repr(s.pat.kind))
-            src = s.init
-            while src.kind == 'paren':
-                src = src.expr
-            if t == 'int' and src.kind == 'path' and len(src.segments) == 1:
-                entry = scope.get(src.segments[0])
-                if entry is not None and entry[0] in self.int_local_key:
-                    key = self.int_local_key[entry[0]]  # `let b = a;`: one type for both, as rustc infers
+            if t == 'int':
+                for name in self.int_operands(s.init):
+                    entry = scope.get(name)
+                    if entry is not None and entry[0] in self.int_local_key:
+                        key = self.int_local_key[entry[0]]  # `let b = a % 2;`: one type for both, as rustc infers
+                        break
             if t == 'int':
                 # The first pass leaves it untyped (so it doesn't steer its uses); the second gives the hint.
                 t = self.int_hints.get(key, 'int' if self.first_pass else 'i32')
@@ -1070,9 +1170,7 @@ class Compiler:
         if s.kind == 'expr_stmt':
             e = s.expr
             pre, code, _ = self.expr(e, scope, None, stmt=True)
-            if code not in ('None', '') and not re.fullmatch(r'[A-Za-z_]\w*', code):
-                pre.append(code)
-            return pre
+            return pre + self.discarded(code)
         if s.kind == 'item':
             it = s.item
             if it.kind == 'const':
@@ -1291,7 +1389,11 @@ class Compiler:
     def e_array_repeat(self, e, scope, expect):
         et = expect[1] if isinstance(expect, tuple) and expect[0] == 'array' else None
         pre, code, t = self.expr(e.value, scope, et)
-        n = self.const_int(e.count, e, scope)
+        if self.uses_const_generic(e.count, scope):  # `[0; N]` in `fn f<const N: usize>`: N is the call's argument
+            pre2, n, _ = self.expr(e.count, scope, 'usize')
+            pre = pre + pre2
+        else:
+            n = self.const_int(e.count, e, scope)
         if t in INT or t in FLOAT or t == 'bool' or t == 'int':
             return pre, f'([{code}] * {n})', ('array', t, None)
         tmp = self.fresh('r')
@@ -1390,9 +1492,9 @@ class Compiler:
         if op == '%':
             return lines, f'urem({a}, {b})' if not (t in INT and INT[t][1]) else f'srem({a}, {b}, {INT[t][0]})', t
         if op in ('<<', '>>'):
-            return lines, self.shift(a, op, b, t), t
+            return lines, self.shift(a, op, b, t, e), t
         if op in ('+', '-', '*'):
-            return lines, self.mask(f'{a} {op} {b}', t), t
+            return lines, self.checked(f'{a} {op} {b}', t, e), t
         if op in ('&', '|', '^'):
             return lines, f'({a} {op} {b})', t
         self.refuse(e, f'operator {op}')
@@ -1412,11 +1514,18 @@ class Compiler:
         code = {'/': f'fdiv({a}, {b})', '%': f'frem({a}, {b})'}.get(op, f'({a} {op} {b})')
         return f'f32r({code})' if t == 'f32' else code
 
-    def shift(self, a, op, b, t):
-        """Rust's shift without overflow checks: the amount is taken modulo the left operand's width."""
+    def checked(self, code, t, node):
+        """A plain `+ - *` of type t: with overflow checks, a value that doesn't fit is a panic at node."""
+        if t not in INT or not self.overflow_checks:
+            return self.mask(code, t)
+        return f'ovf({code}, {INT[t]}, {self.site(node)})'
+
+    def shift(self, a, op, b, t, node):
+        """Rust's shift: an amount of the left operand's width or more is a panic with overflow checks, else taken
+        modulo the width."""
         t = t if t in INT else 'u32'
         bits = INT[t][0]
-        amount = f'(({b}) & {bits - 1})'
+        amount = f'shamt({b}, {bits}, {self.site(node)})' if self.overflow_checks else f'(({b}) & {bits - 1})'
         if op == '<<':
             return self.mask(f'{a} << {amount}', t)
         return f'({a} >> {amount})'
@@ -1770,6 +1879,13 @@ class Compiler:
         return None
 
     # Control flow.
+    @staticmethod
+    def discarded(code):
+        """A value nothing uses, as statements: its code still runs (a call's effects), unless it is a name or None."""
+        if code in ('None', '') or re.fullmatch(r'[A-Za-z_]\w*', code):
+            return []
+        return [code]
+
     def e_block(self, e, scope, expect, stmt=False):
         lines, code, t = self.block(e, scope, expect)
         return lines, code, t
@@ -1786,16 +1902,14 @@ class Compiler:
         lines, test = self.cond(e.cond, inner)
         lines.append(f'if {test}:')
         body, code, t = self.block(e.then, inner, expect)
-        if result:
-            body.append(f'{result} = {code}')
+        body += [f'{result} = {code}'] if result else self.discarded(code)
         lines += ['    ' + x for x in body] or ['    pass']
         if e.other is not None:
             if e.other.kind == 'if':
                 other, ocode, t2 = self.e_if(e.other, scope, expect, stmt)
             else:
                 other, ocode, t2 = self.block(e.other, Scope(scope), expect)
-            if result:
-                other = other + [f'{result} = {ocode}']
+            other = other + ([f'{result} = {ocode}'] if result else self.discarded(ocode))
             lines += ['else:'] + (['    ' + x for x in other] or ['    pass'])
             if t in (None, 'never'):
                 t = t2
@@ -1895,7 +2009,7 @@ class Compiler:
             self.peek_mode = saved
         if pre:
             self.refuse(e, 'a wait loop whose condition needs statements')
-        fenced = bool(e.body.stmts)
+        fenced = any(st.expr.func.segments[-1] == 'fence' for st in e.body.stmts)  # (pause is only a hint)
         return [f'yield ("spin", lambda: {code}, {self.site(e)}, {fenced})']
 
     def e_loop(self, e, scope, expect, stmt=False):
@@ -2024,10 +2138,26 @@ class Compiler:
         if bop == '%':
             return f'srem({cur}, {code}, {INT[t][0]})' if signed else f'urem({cur}, {code})'
         if bop in ('<<', '>>'):
-            return self.shift(cur, bop, code, t)
+            return self.shift(cur, bop, code, t, node)
         if bop in ('+', '-', '*'):
-            return self.mask(f'{cur} {bop} {code}', t if t in INT else 'u32')
+            return self.checked(f'{cur} {bop} {code}', t if t in INT else 'u32', node)
         return f'({cur} {bop} {code})'
+
+    @staticmethod
+    def int_operands(e):
+        """The single-name operands whose type an integer expression's type is (rustc unifies them): `a`, `a % 2`,
+        `(a + b) * c`, `-a`, the left side of a shift."""
+        if e.kind == 'paren':
+            return Compiler.int_operands(e.expr)
+        if e.kind == 'path' and len(e.segments) == 1:
+            return [e.segments[0]]
+        if e.kind == 'unary' and e.op == '-':
+            return Compiler.int_operands(e.expr)
+        if e.kind == 'binary' and e.op in ('+', '-', '*', '/', '%', '&', '|', '^'):
+            return Compiler.int_operands(e.lhs) + Compiler.int_operands(e.rhs)
+        if e.kind == 'binary' and e.op in ('<<', '>>'):
+            return Compiler.int_operands(e.lhs)
+        return []
 
     def note_int_use(self, py, t):
         """A use of an untyped integer local where type t is expected: its type, if it is the first."""
@@ -2080,19 +2210,70 @@ class Compiler:
             return lines, f'GenClosure({name})', ('closure', t, True)
         return lines, name, ('closure', t, False)
 
+    @staticmethod
+    def field_words(words, field):
+        """The tokens of a struct literal's field `field` (to its comma or the literal's end)."""
+        if field not in words or words.index(field) + 1 >= len(words) or words[words.index(field) + 1] != ':':
+            return []
+        out = []
+        for w in words[words.index(field) + 2:]:
+            if w in (',', '}'):
+                break
+            out.append(w)
+        return out
+
+    def raw_l1_unit(self, node, words):
+        """A Tensix instruction written outside the trusted layer (a `tti!`/`push` argument's tokens): the unit whose
+        L1 accesses it makes (RAW_L1: an unpack or pack, given a footprint from that unit's base address), None for one
+        that touches no L1; one that touches L1 any other way is refused."""
+        if node.path in TRUSTED_FILES or not words:
+            return None
+        name = next((w for w in words if w[:1].isupper()), None)
+        if name in RAW_L1_REFUSED:
+            self.refuse(node, f'{name} outside the trusted layer: its L1 accesses have no footprint in the replay')
+        units = RAW_L1.get(name)
+        if units is None:
+            return None
+        if len(units) == 1:
+            return next(iter(units.values()))
+        field = units.get('field')
+        if field in words and words.index(field) + 2 < len(words) and words[words.index(field) + 1] == ':':
+            key = words[words.index(field) + 2]
+        else:
+            key = next((words[i + 2] for i in range(len(words) - 2)
+                        if words[i] == name and words[i + 1] == '::'), None)
+        if key not in units or key == 'field':
+            self.refuse(node, f'{name}: which unit it runs on is not a literal the checker can read')
+        return units[key]
+
     def e_macro(self, e, scope, expect, stmt=False):
         name = e.segs[-1]
         kind = MACROS.get(name)
         if kind is None:
             self.refuse(e, f'macro {name}! is outside the subset')
         if kind == 'tensix':
-            return [], 'None', 'unit'
+            words = [t[1] for t in e.tokens[1:-1] if t[0] != 'str']
+            if words[:1] == [RAW_STALL] and e.path not in TRUSTED_FILES:
+                # A STALLWAIT among raw unpacks and packs: the units it holds, behind the conditions it waits on.
+                stall, wait = (sorted({w for w in self.field_words(words, f) if w[:1].isupper()})
+                               for f in ('stall', 'wait'))
+                return [], f'(yield from T.tensix_stall({stall!r}, {wait!r}, {self.site(e)}))', 'unit'
+            unit = self.raw_l1_unit(e, words)
+            if unit is None:
+                return [], 'None', 'unit'
+            return [], f'(yield from T.tensix_raw({unit!r}, {self.site(e)}))', 'unit'
+        if kind == 'line':
+            return [], str(e.line), 'u32'
         if kind == 'cfg_flag':
-            text = ' '.join(t[1] for t in e.tokens[1:-1])
-            mm = re.fullmatch(r'feature = "(\w+)"', text)
-            if not mm:
-                self.refuse(e, f'cfg!({text})')
-            return [], repr(mm[1] in self.crate.features), 'bool'
+            try:
+                value = self.crate.cfg_true([t[1] for t in e.tokens[1:-1]])
+            except Refusal as err:
+                self.refuse(e, str(err))
+            return [], repr(value), 'bool'
+        if kind == 'expand':
+            text = MACRO_EXPANDERS[name](' '.join(t[1] for t in e.tokens[1:-1]))
+            toks = [(k, v, e.line) for k, v, _ in rs_parse.tokenize(text, e.path)[:-1]]
+            return self.expr(rs_parse.parse_tokens(toks, e.path).expr(), scope, expect)
         if kind == 'assert':
             # Outside a constant (`const _` items and `const { }` blocks are rustc's), assert! is a check that stops
             # the tile when it fails, as a panic would.
@@ -2305,7 +2486,52 @@ class Compiler:
         if ast_t[0] == 'ref' and isinstance(t, tuple) and t[0] == 'ref':
             self.unify(ast_t[2], t[2], generics, names)
 
+    def base_setters(self):
+        """The names of tensix.rs's functions that write an L1 base register (name `Base`, or call one that does):
+        after one, the replay no longer knows the bases, and a raw unpack or pack is refused until they are set."""
+        if self.base_setter_names is None:
+            fns = [it for it in self.crate.fns.values() if it.node.path == 'tensix.rs']
+            uses = {}
+            for it in fns:
+                names, mentions = set(), [False]
+
+                def visit(n):
+                    if isinstance(n, Node):
+                        if n.kind == 'path' and 'Base' in n.segments:
+                            mentions[0] = True
+                        elif n.kind == 'call' and n.func.kind == 'path' and n.func.segments:
+                            names.add(n.func.segments[-1])
+                        elif n.kind == 'method':
+                            names.add(n.name)
+                        for v in n.f.values():
+                            visit(v)
+                    elif isinstance(n, (list, tuple)):
+                        for x in n:
+                            visit(x)
+
+                visit(it.node.body)
+                m0, n0 = uses.get(it.node.name, (False, set()))  # methods of one name: any of them
+                uses[it.node.name] = (m0 or mentions[0], n0 | names)
+            setters = {name for name, (m, called) in uses.items()
+                       if m or called & {'set_base', 'set_base_pipelined', 'set_pack_output_base_pipelined'}}
+            while True:
+                more = {name for name, (_, called) in uses.items() if called & setters} - setters
+                if not more:
+                    break
+                setters |= more
+            self.base_setter_names = setters
+        return self.base_setter_names
+
     def primitive_call(self, prim, item, e, lines, codes, ret, generics, expect):
+        if item.node.path == 'tensix.rs' and prim not in ('set_base', 'set_pack_base') and \
+                item.node.name in self.base_setters():
+            lines = lines + ['T.bases_lost()']
+        if item.fq == 'crate::hw::push' and e.path not in TRUSTED_FILES and e.args:
+            arg = e.args[0]
+            segs = arg.segs if arg.kind == 'struct_lit' else arg.segments if arg.kind == 'path' else []
+            if segs and (segs[0] in RAW_L1 or segs[0] in RAW_L1_REFUSED):
+                self.refuse(e, f'push({segs[0]} ..) outside the trusted layer: an unpack or pack is written tti!(..), '
+                               'which the replay gives its footprint')
         lines, code, t = self.primitive_code(prim, item, e, lines, codes, ret, generics, expect)
         # An argument with effects the primitive doesn't use still runs, first: `job.pack(..).wait()`'s receiver is
         # the work the wait waits for.
@@ -2333,7 +2559,7 @@ class Compiler:
         if prim in ('place4', 'place2'):
             return lines, f'{codes[0]}.place({codes[1]}, {codes[2]}, {prim[-1]}, {s})', ret
         if prim == 'view_at':
-            return lines, f'{codes[0]}.at({codes[1]}, {codes[2]})', ret
+            return lines, f'{codes[0]}.at({codes[1]}, {codes[2]}, {s})', ret
         if prim == 'view_all':
             return lines, f'{codes[0]}', ret
         if prim == 'view_addr':
@@ -2352,6 +2578,9 @@ class Compiler:
         if prim == 'rem':
             return lines, f'hw_rem({codes[0]}, {codes[1]}, {s})', 'u32'
         if prim == 'stop':
+            if not self.cur_effect:  # a stop in a function that is otherwise pure (no T to yield to): the same error
+                return lines + [f'raise FirmwareError({s}, f"the tile stops (hw::stop {{{codes[0]}}})")'], 'None', \
+                    'never'
             return lines, f'(yield from T.stop({codes[0]}, {s}))', 'never'
         if prim == 'at':
             t = generics.get('T')
@@ -2362,9 +2591,16 @@ class Compiler:
             if not (isinstance(t, tuple) and t[0] in ('struct', 'lref')):
                 self.refuse(e, f'hw::at of {t}: an L1 record type is needed')
             return lines, f'LRef({codes[0]}, {self.lay_code(t, e)})', ('lref', t[1])
+        if prim.startswith('host_'):  # the host's trusted layer: the participant's method of that name
+            if not self.cur_effect:
+                self.refuse(e, f'{item.fq} touches a tile, inside a constant or a pure closure')
+            return lines, f'(yield from T.{prim}({", ".join([*codes, str(s)])}))', ret
         if self.peek_mode:
-            if prim in ('rd32', 'rd16', 'rdf'):
-                return lines, f'T.peek({codes[0]}, {2 if prim == "rd16" else 4}, {s})', 'u32'
+            if prim in ('rd32', 'rd16', 'rdf', 'rd8_u32', 'rd16_u32'):
+                size = {'rd16': 2, 'rd16_u32': 2, 'rd8_u32': 1}.get(prim, 4)
+                return lines, f'T.peek({codes[0]}, {size}, {s})', 'u32'
+            if prim == 'nop':
+                return lines, 'None', 'unit'
             self.refuse(e, f'{item.fq} inside a wait loop condition (only reads may be there)')
         if not self.cur_effect:
             self.refuse(e, f'{item.fq} touches memory or the NoC, inside a constant or a pure closure')
@@ -2405,12 +2641,23 @@ class Compiler:
         if prim in ('wr32', 'wr16', 'wrf'):
             size = 2 if prim == 'wr16' else 4
             return lines, f'(yield from T.wr({codes[0]}, {size}, {codes[1]}, {s}))', 'unit'
+        if prim in ('rd8_u32', 'rd16_u32'):  # a byte or halfword load returned as u32
+            return lines, f'(yield from T.rd({codes[0]}, {1 if prim == "rd8_u32" else 2}, {s}))', 'u32'
+        if prim in ('wr8', 'wr16_u32'):  # the value's low byte or halfword stored
+            size = 1 if prim == 'wr8' else 2
+            return lines, f'(yield from T.wr({codes[0]}, {size}, ({codes[1]}) & {(1 << 8 * size) - 1}, {s}))', 'unit'
+        if prim == 'nop':  # a hint or a timing aid: nothing the replay sees
+            return lines, 'None', 'unit'
         if prim == 'fence':
             return lines, 'T.fence()', 'unit'
         if prim == 'fence_l1':
             return lines, f'(yield from T.fence_l1({s}))', 'unit'
         if prim == 'cfg':
             return lines, f'T.cfg({codes[0]}, {codes[1]}, {s})', 'unit'
+        if prim == 'set_base':
+            return lines, f'T.cfg({codes[0]}.d, ({codes[1]}) // 16 - 1, {s})', 'unit'
+        if prim == 'set_pack_base':
+            return lines, f'T.set_pack_base({codes[0]}, {s})', 'unit'
         if prim == 'wall_clock':
             return lines, 'UNK', 'u32'  # timing: a branch on it is refused like one on data
         if prim == 'wait_reached':
@@ -2426,14 +2673,16 @@ class Compiler:
         if prim == 'tensix_wait_fence':
             return lines, f'((yield from T.tensix_wait({s})), T.fence())[1]', 'unit'
         if prim == 'view_get':
-            return lines, f'(yield from T.rd(({codes[0]}.addr + 4 * ({codes[1]})) & 0xffffffff, 4, {s}))', 'f32'
+            return lines, f'(yield from T.rd({codes[0]}.index({codes[1]}, {s}), 4, {s}))', 'f32'
         if prim == 'view_set':
-            return lines, f'(yield from T.wr(({codes[0]}.addr + 4 * ({codes[1]})) & 0xffffffff, 4, {codes[2]}, {s}))', \
-                'unit'
+            return lines, f'(yield from T.wr({codes[0]}.index({codes[1]}, {s}), 4, {codes[2]}, {s}))', 'unit'
         self.refuse(e, f'{item.fq}: a trusted-layer function the checker has no primitive for')
 
     def e_method(self, e, scope, expect, stmt=False):
         name = e.name
+        if name in ('sum', 'count', 'map') and e.recv.kind == 'method' and e.recv.name == 'map' and \
+                (name != 'map' or id(e) in self.whole_maps):
+            self.whole_maps.add(id(e.recv))
         pre, recv, rt = self.expr(e.recv, scope, None)
         t = unwrap_ref(rt)
         s = self.site(e)
@@ -2456,8 +2705,15 @@ class Compiler:
             for x in e.args:
                 if x.kind == 'closure':
                     self.closure_hints[id(x)] = hint
-        lines, codes = self.args(e, scope, [None] * len(e.args))
+        same = name in ('min', 'max') and len(e.args) == 1  # an argument of the receiver's type
+        lines, codes = self.args(e, scope, [t if same and t in INT else None] * len(e.args))
         self.method_arg_types = list(self.last_arg_types)
+        if same and t == 'int' and self.method_arg_types[0] in INT:
+            t = self.method_arg_types[0]  # `n.min(m)` with n untyped: n takes m's type, as rustc infers
+            for name_ in self.int_operands(e.recv):
+                entry = scope.get(name_)
+                if entry is not None:
+                    self.note_int_use(entry[0], t)
         lines, allc = self.seq([(pre, recv), (lines, ', '.join(codes) if codes else '')])
         recv = allc[0]
         a = codes and allc[1]
@@ -2608,6 +2864,9 @@ class Compiler:
             if name == 'unwrap_or':
                 return lines, f'opt_unwrap_or({recv}, {a[0]})', t[1]
             return lines, self.gcall('opt_map', f'{recv}, {a[0]}'), ('opt', self.closure_ret())
+        if name == 'fill' and isinstance(t, tuple) and t[0] == 'array':
+            tmp = self.fresh('f')  # a local array (a list): every element a copy of the value
+            return lines + [f'{tmp} = {recv}', f'{tmp}[:] = [cp({a[0]}) for _ in range(len({tmp}))]'], 'None', 'unit'
         # Iterators (eager lists; ranges stay ranges).
         if isinstance(t, tuple) and t[0] in ('range', 'iter', 'array', 'slice') or name in ('zip', 'enumerate', 'rev'):
             et = t[1] if isinstance(t, tuple) and t[0] in ('range', 'iter', 'array', 'slice') else None
@@ -2632,6 +2891,11 @@ class Compiler:
             if name in ('any', 'all'):
                 return lines, self.gcall('iany', f'{recv}, {a[0]}, {name == "any"}'), 'bool'
             if name == 'map':
+                # Rust's map is lazy: its closure runs as each element is taken. The replay maps eagerly, which is
+                # the same only when every element is taken, in order, with nothing between (sum, count).
+                if id(e) not in self.whole_maps:
+                    self.refuse(e, 'an iterator .map() not consumed whole by .sum() or .count() (its closure runs '
+                                   'lazily; use a for loop)')
                 return lines, self.gcall('imap', f'{recv}, {a[0]}'), ('iter', self.closure_ret())
             if name in ('copied', 'cloned'):
                 return lines, f'[deref(x) for x in {recv}]', ('iter', unwrap_ref(et))

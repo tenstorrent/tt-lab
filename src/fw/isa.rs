@@ -306,8 +306,15 @@ pub struct SetAdcXy {
 
 impl SetAdcXy {
     pub const fn word(self) -> u32 {
-        op(0x51, (self.adcs << 21) + (self.ch1_y << 15) + (self.ch1_x << 12) + (self.ch0_y << 9) + (self.ch0_x << 6) +
-                 self.set)
+        op(
+            0x51,
+            (self.adcs << 21)
+                + (self.ch1_y << 15)
+                + (self.ch1_x << 12)
+                + (self.ch0_y << 9)
+                + (self.ch0_x << 6)
+                + self.set,
+        )
     }
 }
 
@@ -331,8 +338,15 @@ pub struct SetAdcZw {
 
 impl SetAdcZw {
     pub const fn word(self) -> u32 {
-        op(0x54, (self.adcs << 21) + (self.ch1_w << 15) + (self.ch1_z << 12) + (self.ch0_w << 9) + (self.ch0_z << 6) +
-                 self.set)
+        op(
+            0x54,
+            (self.adcs << 21)
+                + (self.ch1_w << 15)
+                + (self.ch1_z << 12)
+                + (self.ch0_w << 9)
+                + (self.ch0_z << 6)
+                + self.set,
+        )
     }
 }
 
@@ -379,8 +393,10 @@ pub struct SetRwc {
 
 impl SetRwc {
     pub const fn word(self) -> u32 {
-        op(0x37, (self.flip << 22) + (self.cr << 18) + (self.dst << 14) + (self.srcb << 10) + (self.srca << 6) +
-                 self.set)
+        op(
+            0x37,
+            (self.flip << 22) + (self.cr << 18) + (self.dst << 14) + (self.srcb << 10) + (self.srca << 6) + self.set,
+        )
     }
 }
 
@@ -508,8 +524,14 @@ pub struct MovA2D {
 
 impl MovA2D {
     pub const fn word(self) -> u32 {
-        op(0x12, ((self.dst_32b_lo as u32) << 23) + (self.src_row << 17) + (self.addr_mod << 14) +
-                 ((self.rows as u32) << 12) + self.dst_row)
+        op(
+            0x12,
+            ((self.dst_32b_lo as u32) << 23)
+                + (self.src_row << 17)
+                + (self.addr_mod << 14)
+                + ((self.rows as u32) << 12)
+                + self.dst_row,
+        )
     }
 }
 
@@ -552,8 +574,14 @@ pub struct ZeroAcc {
 
 impl ZeroAcc {
     pub const fn word(self) -> u32 {
-        op(0x10, ((self.mode as u32) << 19) + ((self.dst_32b as u32) << 18) + ((self.revert as u32) << 17) +
-                 (self.addr_mod << 14) + self.index)
+        op(
+            0x10,
+            ((self.mode as u32) << 19)
+                + ((self.dst_32b as u32) << 18)
+                + ((self.revert as u32) << 17)
+                + (self.addr_mod << 14)
+                + self.index,
+        )
     }
 }
 
@@ -575,8 +603,13 @@ pub struct ZeroSrc {
 
 impl ZeroSrc {
     pub const fn word(self) -> u32 {
-        op(0x11, ((self.negative_inf as u32) << 4) + ((self.single_bank as u32) << 3) +
-                 ((self.both_banks as u32) << 2) + self.srcs)
+        op(
+            0x11,
+            ((self.negative_inf as u32) << 4)
+                + ((self.single_bank as u32) << 3)
+                + ((self.both_banks as u32) << 2)
+                + self.srcs,
+        )
     }
 }
 
@@ -607,10 +640,22 @@ pub struct UnpacrFields {
 
 impl UnpacrFields {
     pub const fn word(self) -> u32 {
-        op(0x42, (self.unpack_block_selection << 23) + (self.addr_mode << 15) + (self.cfg_context_cnt_inc << 13) +
-                 (self.cfg_context_id << 10) + (self.addr_cnt_context_id << 8) + (self.ovrd_thread_id << 7) +
-                 (self.set_dat_valid << 6) + (self.srcb_bcast << 5) + (self.zero_write2 << 4) +
-                 (self.auto_inc_context_id << 3) + (self.row_search << 2) + (self.search_cache_flush << 1) + self.last)
+        op(
+            0x42,
+            (self.unpack_block_selection << 23)
+                + (self.addr_mode << 15)
+                + (self.cfg_context_cnt_inc << 13)
+                + (self.cfg_context_id << 10)
+                + (self.addr_cnt_context_id << 8)
+                + (self.ovrd_thread_id << 7)
+                + (self.set_dat_valid << 6)
+                + (self.srcb_bcast << 5)
+                + (self.zero_write2 << 4)
+                + (self.auto_inc_context_id << 3)
+                + (self.row_search << 2)
+                + (self.search_cache_flush << 1)
+                + self.last,
+        )
     }
 }
 
@@ -640,10 +685,21 @@ pub struct PacrFields {
 
 impl PacrFields {
     pub const fn word(self) -> u32 {
-        op(0x41, (self.cfg_context << 21) + (self.row_pad_zero << 18) + (self.dst_access_mode << 17) +
-                 (self.addr_mode << 15) + (self.addr_cnt_context << 13) + (self.zero_write << 12) +
-                 (self.read_intf_sel << 8) + (self.ovrd_thread_id << 7) + (self.concat << 4) + (self.ctxt_ctrl << 2) +
-                 (self.flush << 1) + self.last)
+        op(
+            0x41,
+            (self.cfg_context << 21)
+                + (self.row_pad_zero << 18)
+                + (self.dst_access_mode << 17)
+                + (self.addr_mode << 15)
+                + (self.addr_cnt_context << 13)
+                + (self.zero_write << 12)
+                + (self.read_intf_sel << 8)
+                + (self.ovrd_thread_id << 7)
+                + (self.concat << 4)
+                + (self.ctxt_ctrl << 2)
+                + (self.flush << 1)
+                + self.last,
+        )
     }
 }
 
@@ -1054,8 +1110,15 @@ pub struct SfpStochRnd {
 
 impl SfpStochRnd {
     pub const fn word(self) -> u32 {
-        op(0x8e, ((self.rounding as u32) << 21) + (self.imm << 16) + (self.b << 12) + (self.src << 8) +
-                 (self.dest << 4) + self.mode)
+        op(
+            0x8e,
+            ((self.rounding as u32) << 21)
+                + (self.imm << 16)
+                + (self.b << 12)
+                + (self.src << 8)
+                + (self.dest << 4)
+                + self.mode,
+        )
     }
 }
 

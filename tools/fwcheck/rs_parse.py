@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A parser for the Rust the firmware's checker reads (Python 3.12+, standard library only).
+"""A parser for the Rust the firmware's checker reads (Python 3.10+, standard library only).
 
 parse(text, path) -> a Module of items; every node carries (path, line). The grammar is the subset docs/tools.md
 lists: items (fn, const, static, struct, enum, impl, use, mod, macro_rules, trait
@@ -12,10 +12,16 @@ grammar lacks is a ParseError at its file:line, so nothing is skipped silently.
 import re
 
 
-# The trusted layer: its functions are the checker's primitives, never compiled, so the subset's restrictions on types
-# and clauses don't apply to them (rs_compile.py imports this set).
-TRUSTED_FILES = {'hw.rs', 'tensix.rs'}
+# The trusted layer's files: its functions are the checker's primitives, never compiled, so the subset's restrictions
+# on types and clauses don't apply to them (the host model names them: rs_compile.trusted_layer).
+TRUSTED_FILES = set()
 
+
+
+def is_cfg(text):
+    """An attribute (its tokens' texts) that can remove code: a cfg, or a cfg_attr that applies one."""
+    words = text.split(' ')
+    return words[0] == 'cfg' or words[0] == 'cfg_attr' and ('cfg' in words[1:] or 'cfg_attr' in words[1:])
 
 class Refusal(Exception):
     """A construct outside the subset, at its file:line."""
@@ -171,8 +177,15 @@ class Parser:
                 depth += (v in '([{') - (v in ')]}') if self.peek()[0] == 'punct' else 0
                 self.i += 1
             text = ' '.join(t[1] for t in self.toks[start:self.i - 1])
+            if inner and is_cfg(text):
+                self.error('an inner #![cfg] is outside the subset')
             attrs.append((text, inner, line))
         return attrs
+
+    def no_cfg(self, attrs, what):
+        """Attributes the compiler doesn't evaluate: a cfg among them would be ignored, so it is refused."""
+        if any(is_cfg(text) for text, _, _ in attrs):
+            self.error(f'a #[cfg] on {what} is outside the subset')
 
     # Items.
     def module(self):
@@ -253,7 +266,13 @@ class Parser:
             name = self.ident()
             body = self.token_tree()
             return Node('macro_rules', self.path, line, name=name, body=body, attrs=attrs)
-        if self.path in TRUSTED_FILES and self.is_('unsafe') and self.is_('extern', 1):
+        if self.is_('extern') and self.is_('crate', 1):
+            # `extern crate alloc;`: a library crate brought in by name; a path into it is outside the subset
+            self.i += 2
+            name = self.ident()
+            self.expect(';')
+            return Node('extern_crate', self.path, line, name=name, attrs=attrs)
+        if self.path in TRUSTED_FILES and self.is_('unsafe') and self.is_('extern', 1) and not self.extern_fn():
             self.i += 2
             if self.peek()[0] == 'str':
                 self.i += 1
@@ -268,6 +287,13 @@ class Parser:
             qualifiers.append(q)
         if self.is_('fn'):
             return self.fn(line, attrs, pub, qualifiers)
+        if not qualifiers and self.peek()[0] == 'ident' and self.is_('!', 1) and self.peek(2)[1] in '([{':
+            # an item macro (`record! { .. }`): its tokens, for the host model's expander (rs_compile.MACRO_EXPANDERS)
+            name = self.ident()
+            self.i += 1
+            tokens = self.token_tree()
+            self.accept(';')
+            return Node('item_macro', self.path, line, name=name, tokens=tokens, attrs=attrs)
         self.error('an item outside the subset')
 
     def global_asm_item(self):
@@ -399,6 +425,7 @@ class Parser:
         self.expect('{')
         while not self.accept('}'):
             fattrs = self.attributes()
+            self.no_cfg(fattrs, 'a field')
             if self.accept('pub'):
                 if self.is_('('):
                     self.skip_group()
@@ -419,7 +446,7 @@ class Parser:
         self.expect('{')
         variants = []
         while not self.accept('}'):
-            self.attributes()
+            self.no_cfg(self.attributes(), 'a variant')
             vline = self.line()
             vname = self.ident()
             fields = None
@@ -481,7 +508,7 @@ class Parser:
         params = []
         receiver = None
         while not self.accept(')'):
-            self.attributes()
+            self.no_cfg(self.attributes(), 'a parameter')
             pline = self.line()
             if self.is_('self') or (self.is_('&') and (self.is_('self', 1) or self.is_('mut', 1) and self.is_('self', 2)
                                                      or self.peek(1)[0] == 'life')):
@@ -555,6 +582,12 @@ class Parser:
                                                        bounds[0][0] == 'fnsugar'):
                 self.error(f'{kind} Trait types are outside the subset (but `impl Fn(..)`, a closure parameter)')
             return (kind, bounds)
+        if self.is_('fn') and self.path in TRUSTED_FILES:
+            self.i += 1  # a trusted layer's function pointer: an opaque type to the replay (`fn(..) -> T`)
+            self.skip_group()
+            if self.accept('->'):
+                self.type_()
+            return ('fnptr',)
         if self.is_('fn') or self.is_('extern') or self.is_('unsafe'):
             self.error('function pointer types are outside the subset')
         segments, args = [], []
@@ -701,7 +734,7 @@ class Parser:
         self.expect('{')
         saved, self.no_struct = self.no_struct, 0
         stmts = []
-        tail = None
+        tail = tail_attrs = None
         while not self.accept('}'):
             attrs = self.attributes()
             sline = self.line()
@@ -717,6 +750,12 @@ class Parser:
                 self.expect(';')
                 stmts.append(Node('let', self.path, sline, pat=pat, ty=ty, init=init, attrs=attrs))
                 continue
+            if self.path in TRUSTED_FILES and self.is_('unsafe') and self.is_('extern', 1) and not self.extern_fn():
+                self.i += 2  # a trusted function's declaration of an outside symbol: nothing the replay runs
+                if self.peek()[0] == 'str':
+                    self.i += 1
+                self.token_tree()
+                continue
             if self.is_item_start():
                 stmts.append(Node('item', self.path, sline, item=self.item(attrs), attrs=attrs))
                 continue
@@ -728,20 +767,24 @@ class Parser:
                 if self.accept(';') or not self.is_('}'):
                     stmts.append(Node('expr_stmt', self.path, sline, expr=e, attrs=attrs))
                 else:
-                    tail = e
+                    tail, tail_attrs = e, attrs
                 continue
             e = self.expr_stmt()
             if self.accept(';'):
                 stmts.append(Node('expr_stmt', self.path, sline, expr=e, attrs=attrs))
             elif self.is_('}'):
-                tail = e
+                tail, tail_attrs = e, attrs
             elif e.kind in ('if', 'if_let', 'match', 'while', 'loop', 'for', 'block', 'unsafe', 'const_block') or \
                     e.kind == 'macro' and e.delim == '{':
                 stmts.append(Node('expr_stmt', self.path, sline, expr=e, attrs=attrs))
             else:
                 self.error('expected ; or }')
         self.no_struct = saved
-        return Node('block', self.path, line, stmts=stmts, tail=tail)
+        return Node('block', self.path, line, stmts=stmts, tail=tail, tail_attrs=tail_attrs or [])
+
+    def extern_fn(self):
+        """`unsafe extern "C" fn`: a function with the C ABI (an item), not an extern block."""
+        return self.is_('fn', 2) or self.peek(2)[0] == 'str' and self.is_('fn', 3)
 
     def is_item_start(self):
         v = self.peek()[1]

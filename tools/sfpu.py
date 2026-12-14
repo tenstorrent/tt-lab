@@ -2,128 +2,13 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline BH SFPU fragment compiler (Python 3.12+, standard library only).
+"""BH SFPU kernel compiler: src/fw/kernels.sfpu to Rust for src/fw, with isa.rs's instruction structs.
 
-Usage: python3 tools/sfpu.py kernels.sfpu isa.rs [-o sfpu.rs]
-       python3 tools/sfpu.py --self-test
-
-Input is Python-shaped syntax, never executed. Each @sfpu function produces a
-Rust function for src/fw, its instructions written with isa.rs's structs (the
-compiler works on a C++-shaped form of it first; rust() below). The caller supplies Dst, configuration, enabled
-condition codes, synchronization, and fixed-register inputs. Only LRegs 0..7
-are allocated; 9/10 are zero/one, and 11..14 are caller-configured constants.
-Other LRegs are untouched. preserve reserves writable registers.
-templates=('offset',) declares uint32_t template parameters (const generics), separate from
-vector arguments. Dst offsets accept affine expressions using +, -, and integer
-multipliers. Parameters are in 0..1023; instantiated offsets are checked with
-static_assert. Template names cannot be assigned or used as vector operands.
-offsets=('row',) declares runtime uint32_t Dst-offset arguments, listed in the
-function signature alongside vector arguments. They accept the same affine
-address expressions but cannot be assigned or used as vectors or immediates.
-The caller guarantees each parameter and resulting address is in 0..1023;
-runtime checks are not inserted. Dynamic addresses emit through the caller's
-tensix_instruction(uint32_t), declared before the generated include. Constant
-addresses retain TTI emission. Scalar helper parameters remain unsupported.
-Unpreserved input registers may be clobbered after their last use.
-replay=True requires a nonempty body of at most 32 compile-time TTI instructions,
-with no runtime parameters or scalar assignments. It emits <name>_instruction_count,
-including inserted copies/NOPs. The caller owns recording, replay storage, live
-LReg inputs, and RWC/configuration effects; the compiler does not emit REPLAY.
-
-Operations: sfpload(offset, fmt="fp32"|"bf16"), sfpstore(value, offset,
-fmt=...), sfpadd(a, b), sfpmul(a, b), sfpmad(a, b, c). Addresses are literal
-Dst instruction offsets (0..1023), not byte addresses; BH ignores the upper
-bits of the 13-bit field, so larger offsets would alias. Loads/stores accept
-addrmod=0..3 (default zero); the caller configures the selected address modifier.
-addrmods=('step',) declares compile-time AddrMod parameters, following Dst
-template parameters in the generated C++ template argument list. These may only
-be used as load/store addrmod arguments; instantiations are checked against 0..3.
-Named operands are accepted. ZERO names the architectural zero constant.
-constants={11: 0x..., ...} declares exact bit patterns supplied by the caller
-in LRegs 11..14. Matching sfploadi calls, including those in inlined helpers,
-reuse these read-only registers. No setup or synchronization is emitted.
-Input bindings cannot overlap this declaration; undeclared registers are not
-assumed to contain any particular value.
-bits=('pattern',) declares runtime uint32_t parameters for sfploadi and scalar arithmetic.
-They follow runtime offsets in the C++ argument list and always emit two
-halfword loads through tensix_instruction().
-add32(a,b)/sub32(a,b) are explicit scalar uint32_t arithmetic, wrapping modulo
-2^32. They accept scalar parameters, uint32_t literals, and scalar results.
-Scalar assignments have value semantics and inline as pure C++ expressions;
-they are separate from vectors and cannot occur inside SFPU predicates.
-Results can feed sfploadi or Dst addresses (whose range remains the caller's
-responsibility). Python arithmetic operators retain their existing offset-only
-meaning; add32/sub32 do not promise a particular RISC-V instruction.
-sfploadi(imm) broadcasts raw 32-bit bits, reusing read-only LRegs 8/9/10 on an
-exact bit match, otherwise using one BF16-immediate instruction when
-the low 16 bits are zero and two halfword loads otherwise.
-sfpmuli(a, imm) uses a raw 16-bit BF16 immediate. SFPMULI is explicit only;
-sfpmul with sfploadi is not folded into it. sfpadd(a, b, negate_b=True) subtracts b. sfpiadd(a, imm)
-adds a signed 12-bit immediate to raw bits without changing flags.
-Ordinary sfpadd with a finite BF16-exact broadcast can fuse to SFPADDI when its
-other operand dies at the add and its output binding permits in-place use,
-or a single-use constant load can be removed to pay for the necessary copy.
-Subtraction and nonfinite immediates are left unchanged.
-sfpmad(a,b,c,negate_product=True) computes c-a*b. sfpsetsgn(a,sign=0|1) replaces
-the sign bit without changing any other bits, including NaN payloads. sfpabs(a), sfpneg(a),
-and sfprecip(a) map to FP32 absolute value, sign flip, and BH approximate
-reciprocal. sfpmin(a,b)/sfpmax(a,b) use SFPSWAP semantics; b is a constant
-register or a vector that dies there (SFPSWAP leaves the other extreme in it). sfpround(a,fmt="bf16",rounding="nearest")
-uses SFPSTOCHRND's nearest BF16 conversion (ties upward in magnitude).
-Stochastic rounding is intentionally unsupported, despite the hardware opcode's
-name. Only the deterministic nearest BF16 conversion is exposed.
-sfpsetexp(a, exponent) replaces a's exponent with exponent's low eight bits.
-sfpshft2(a, mode="rotate") rotates each eight-lane subvector right by one lane.
-Explicit sfpnop() is unsupported. Mandatory instruction gaps belong in compiler
-lowering, not source code. A rotate consuming the preceding ADD/MUL/MAD result
-gets an SFPNOP for BH's missed dependency. A rotate immediately consuming a
-fragment input gets the same conservative entry gap. Other SFPU instructions
-provide that gap themselves; consecutive rotates use hardware interlocking.
-Load-macro sequences remain unsupported.
-
-setrwc(dst=0) sets Dst RWC and its carry register to a literal 0..15, leaving
-SrcA/SrcB/fidelity and bank state untouched. It is a standalone, unconditional
-side effect, emitted in source order without a wait. It is not an SFPU cycle
-and does not clear pending SFPU dependency tracking. Other SETRWC fields are
-not yet exposed; callers still own cross-engine synchronization.
-
-with sfpiadd(test, -1, cc="gte0") (or cc="lt0") enables all lanes, sets the
-mask from the signed integer sum, and runs a non-nested region. Alternatively,
-with sfpsetcc(test,cc="lt0"|"gte0"|"eq0"|"ne0") tests raw signed bits
-against zero; notably negative zero satisfies lt0. Existing names
-assigned there retain their prior inactive lanes; new names are region-local.
-Inactive-lane seeds are copied before entry, then masked results are copied
-into those destinations before exit. A last-use arithmetic update can reuse
-the old value's register instead. Stores within the region are masked.
-Exit disables predication and clears flags, matching SFPENCC(0,0,0,10).
-a,b,c,d = sfptransp(a,b,c,d) transposes four vectors; an eight-vector form
-transposes both groups. Lowering places operands in LRegs 0..3 or 0..7 and
-clobbers all eight registers. Preserved or live-through values cause an error.
-Operands are copied into place as needed; a cyclic shuffle without scratch
-space is rejected. Results occupy the corresponding physical registers; an
-incompatible output binding is rejected rather than silently changing semantics.
-Transpose is unconditional only. Loops, arbitrary Python, and scheduling are unsupported.
-No fusion or arithmetic reassociation occurs.
-@sfpu_helper() defines a reusable vector-valued helper with plain arguments and
-a final return. Calls are hygienically inlined before allocation, including
-named arguments and nested expressions. Helpers have no physical register ABI;
-only @sfpu entry points bind registers. A helper returns one vector.
-Recursion is unsupported; helper compile-time parameters are deferred.
-Nested expressions emit left-to-right. Stores remain in source order.
-
-Return names must match outputs exactly. Required output registers constrain
-allocation directly; no spills are inserted. Input-to-output, tied-operand,
-and masked-merge copies are inserted when needed. A feasible block
-may therefore fail this deliberately simple allocator. Source line annotations
-and the register contract are emitted for auditing. Every fragment is checked
-against the LReg reads BH's interlock misses after a late write. Beyond that,
-callers still own engine hazards and configuration.
-
-Each fragment's effects are derived from the emitted instructions rather than
-from allocation (the LRegs whose entry values reach a result, outputs and
-clobbers, the ordered Dst accesses, the net RWC effect; the self-test reads
-them). Compilation fails if a result depends on an undeclared LReg or a
-preserved LReg is written.
+The input language, the output and the checks are described in docs/tools.md ("SFPU kernel compiler"). In the code:
+Compiler parses each @sfpu function (helpers inlined first) into a Fragment of Instrs, allocating LRegs 0..7 with no
+spills; lreg_fields and sfpu_timing hold the BH interlock rule each fragment is checked against; rust() writes the
+Fragments as Rust; Tests is --self-test. Instructions keep source order (no scheduling, no reassociation; the SFPADDI
+fold is the one fusion), and a fragment's effects come from its emitted instructions, never from the allocator's view.
 """
 
 import argparse
@@ -152,35 +37,48 @@ class Value:
     mod: int = 0
 
 
-def instructions(lines):
-    """A fragment's emitted instructions, as (name, fields, runtime); fields are ints or C++ expressions. A line that
-    is not an instruction the lowering emits returns its text instead."""
-    result = []
-    for text in lines[next(i for i, s in enumerate(lines) if s.startswith("static inline")) + 1:]:
-        text = text.split(" //")[0].strip()
-        if text.startswith("static_assert(") or text in ("}", ""):
-            continue
-        if text.startswith("static constexpr"):
-            break
-        m = (re.fullmatch(r"TTI_(\w+)(?:\((.*)\))?;", text) or
-             re.fullmatch(r"tensix_instruction\(TT_OP_(\w+)\((.*)\)\);", text))
-        if m:
-            fields = []
-            if m[2]:
-                depth, start = 0, 0
-                for i, c in enumerate(m[2] + ","):
-                    depth += (c == "(") - (c == ")")
-                    if c == "," and not depth:
-                        field = m[2][start:i].strip()
-                        fields.append(int(field[:-1]) if re.fullmatch(r"\d+u", field) else field)
-                        start = i + 1
-            result.append((m[1], fields, text.startswith("tensix_instruction")))
-            continue
-        m = re.fullmatch(r"tensix_instruction\(pack_u16\((\w+), TT_OP_SFPLOADI\((\d+)u, 10u, 0u\) >> 16\)\);", text)
-        if not m:
-            return text
-        result.append(("SFPLOADI", [int(m[2]), 10, m[1]], True))
-    return result
+@dataclass(frozen=True)
+class Affine:
+    """A Dst offset over template or run-time parameters: constant + k * name + ..., computed in i64."""
+    constant: int
+    terms: tuple  # ((name, k), ...)
+
+
+@dataclass(frozen=True)
+class Wrap:
+    """add32 (op "+") or sub32 (op "-"): u32 arithmetic, wrapping."""
+    op: str
+    a: object
+    b: object
+
+
+@dataclass(frozen=True)
+class High:
+    """value >> 16: a run-time immediate's upper half."""
+    value: object
+
+
+# An instruction field is an int, a parameter's name, or one of the three expressions above.
+
+
+@dataclass
+class Instr:
+    name: str  # the ISA's mnemonic
+    fields: list  # in the ISA's order
+    runtime: bool = False  # pushed at run time (push) rather than a constant instruction (tti!)
+    note: str = ""  # the trailing comment
+
+
+@dataclass
+class Fragment:
+    name: str
+    header: list  # comment lines
+    consts: tuple  # const generic parameters: Dst templates, then AddrMods
+    params: tuple  # run-time u32 parameters: Dst offsets, then bits
+    checks: list  # const assertions, (expression, limit, message): 0 <= expression < limit
+    code: list  # Instr
+    written: list  # LRegs written, outputs included
+    count: int | None = None  # a replay body's instruction count
 
 
 # BH Vector Unit timing, from the BH ISA doc (tt-isa-documentation BlackholeA0/TensixTile/TensixCoprocessor: SFPMAD.md,
@@ -252,10 +150,8 @@ def sfpu_timing(code):
     return cycles, missed
 
 
-# Rust output. The compiler's own form of a fragment is the C++-shaped text above (TTI_<mnemonic>(fields) for a
-# constant instruction, tensix_instruction(TT_OP_<mnemonic>(fields)) for a run-time one, fields in the ISA's order);
-# rust() writes it as src/fw's Rust: each instruction as its struct from src/fw/isa.rs, in `tti!` (constant) or
-# `push` (run-time), template parameters as const generics, static_asserts as const assertions.
+# Rust output: rust() writes the compiled fragments as src/fw's Rust, each instruction as its struct from src/fw/isa.rs,
+# in `tti!` (constant) or `push` (run-time), template parameters as const generics, range checks as const assertions.
 
 # Each instruction's struct in isa.rs and the struct's field for each of the compiler's fields in order (None: a field
 # the ISA has at zero, which the struct doesn't name).
@@ -296,13 +192,12 @@ class Isa:
             if ty != 'u32':
                 self.sets.setdefault(ty, []).append((name, int(value, 0)))
 
-    def value(self, ty, text):
-        """A literal field value as its enum variant or named constant(s)."""
-        if ty == 'u32' or not re.fullmatch(r'\d+', text):
-            return text
-        v = int(text)
+    def value(self, ty, v):
+        """A literal field value of type `ty` as Rust: its enum variant or named constant(s)."""
+        if ty == 'u32':
+            return str(v)
         if ty == 'bool':
-            assert v in (0, 1), text
+            assert v in (0, 1), v
             return 'true' if v else 'false'
         if ty in self.enums:
             names = [n for n, x in self.enums[ty] if x == v]
@@ -318,91 +213,74 @@ class Isa:
         return ' | '.join(bits)
 
 
-def rust(code, isa):
-    """The compiled fragments (the compiler's text) as a Rust module for src/fw."""
+def rust_expr(x, consts):
+    """A field as a Rust u32 expression; `consts` names the const generics (written in upper case)."""
+    if type(x) is int:
+        return str(x)
+    if isinstance(x, str):
+        return x.upper() if x in consts else x
+    if isinstance(x, Affine):
+        terms = [f"{x.constant}i64"] + [f"{k}i64 * ({rust_expr(n, consts)} as i64)" for n, k in x.terms]
+        return f"(({' + '.join(terms)})) as u32"
+    if isinstance(x, Wrap):
+        return f"(({rust_expr(x.a, consts)}) {x.op} ({rust_expr(x.b, consts)}))"
+    assert isinstance(x, High), x
+    return f"({rust_expr(x.value, consts)} >> 16)"
+
+
+def rust_check(x, limit, consts):
+    """A range check's condition: 0 <= x < limit (a name is a u32, never negative)."""
+    if isinstance(x, str):
+        return f"{rust_expr(x, consts)} < {limit}"
+    terms = "".join(f" + {rust_expr(n, consts)} as i64" if k == 1 else f" + {k}i64 * {rust_expr(n, consts)} as i64"
+                    for n, k in x.terms)
+    value = f"({x.constant}i64{terms})"
+    return f"{value} >= 0 && {value} < {limit}"
+
+
+def rust(fragments, isa):
+    """The compiled fragments as a Rust module for src/fw."""
     used = set()
 
-    def name(n, consts):
-        return n.upper() if n in consts else n
-
-    def instruction(mnemonic, args):
+    def instruction(mnemonic, fields, consts):
         if mnemonic not in RUST_STRUCTS:
             raise CompileError(f'{mnemonic} has no struct in isa.rs')
-        struct, fields = RUST_STRUCTS[mnemonic]
-        assert len(args) == len(fields), (mnemonic, args)
+        struct, names = RUST_STRUCTS[mnemonic]
+        assert len(fields) == len(names), (mnemonic, fields)
         used.add(struct)
         parts = []
-        for field_name, a in zip(fields, args):
+        for field_name, x in zip(names, fields):
             if field_name is None:
-                assert a == '0', (mnemonic, args)
+                assert x == 0, (mnemonic, fields)
                 continue
             ty = isa.fields[struct][field_name]
-            v = isa.value(ty, a)
+            v = isa.value(ty, x) if type(x) is int else rust_expr(x, consts)
             if ty not in ('u32', 'bool'):
                 used.update(re.findall(r'\b[A-Z]\w*', v.split('::')[0]))
             parts.append(f'{field_name}: {v}')
         return f'{struct} {{ {", ".join(parts)} }}' if parts else struct
 
-    def arg(text, consts):
-        """One operand as a Rust u32 expression: the compiler writes literals (`3u`), names, uint32_t casts and
-        (aLL + bLL * int64_t(x) ...) offsets; uint32_t arithmetic wraps in both languages (Rust release builds)."""
-        text = text.strip()
-        wide = 'LL' in text
-        text = re.sub(r'(-?\d+)LL\b', r'\1i64', text)
-        text = re.sub(r'\bint64_t\((\w+)\)', r'(\1 as i64)', text)
-        text = re.sub(r'\buint32_t\(', '(', text)
-        text = re.sub(r'\b(\d+)u\b', r'\1', text)
-        if re.search(r'[^\w\s()+\-*>]', text):
-            raise ValueError(f'operand {text!r}')
-        text = re.sub(r'\b[A-Za-z_]\w*\b', lambda m: name(m[0], consts) if m[0] not in ('as', 'i64') else m[0], text)
-        return f'({text}) as u32' if wide else text
-
     lines = []
-    consts, runtime = [], []
-    for raw in code.splitlines():
-        line = raw.strip()
-        comment = ''
-        if '; //' in line:
-            line, comment = line.split('; //', 1)
-            line += ';'
-            comment = ' //' + comment
-        if not line:
+    for f in fragments:
+        if lines:
             lines.append('')
-        elif line.startswith('//'):
-            lines.append(raw)
-        elif m := re.fullmatch(r'template<(.*)>', line):
-            consts = [p.split()[-1] for p in m[1].split(',')]
-        elif m := re.fullmatch(r'static inline void (\w+)\((.*)\) \{', line):
-            params = [p.split()[-1] for p in m[2].split(',') if p.strip() and p.strip() != 'void']
-            runtime = params
-            generics = '<' + ', '.join(f'const {c.upper()}: u32' for c in consts) + '>' if consts else ''
-            lines += ['#[inline(always)]', f'pub fn {m[1]}{generics}({", ".join(f"{p}: u32" for p in params)}) {{']
-        elif m := re.fullmatch(r'static constexpr uint32_t (\w+) = (\d+)u;', line):
-            lines.append(f'pub const {m[1].upper()}: u32 = {m[2]};')
-        elif line == '}':
-            lines.append('}')
-            consts, runtime = [], []
-        elif m := re.fullmatch(r'static_assert\((.*), (".*")\);', line):
-            cond = re.sub(r'\((-?\d+)LL \+ 1LL \* int64_t\((\w+)\)\)',
-                          lambda t: f'({t[1]}i64 + {name(t[2], consts)} as i64)', m[1])
-            cond = re.sub(r'\b(\w+) < (\d+)u\b', lambda t: f'{name(t[1], consts)} < {t[2]}', cond)
-            lines.append(f'    const {{ assert!({cond}, {m[2]}) }};')
-        elif m := re.fullmatch(r'TTI_(\w+)(?:\((.*)\))?;', line):
-            args = [arg(a, consts) for a in m[2].split(',')] if m[2] else []
-            if any(re.search(rf'\b{p}\b', a) for a in args for p in runtime):
-                raise ValueError(f'run-time operand in a constant instruction: {line}')
-            lines.append(f'    tti!({instruction(m[1], args)});{comment}')
-        elif m := re.fullmatch(r'tensix_instruction\(TT_OP_(\w+)\((.*)\)\);', line):
-            args = [arg(a, consts) for a in m[2].split(',')]
-            lines.append(f'    push({instruction(m[1], args)});{comment}')
-        elif m := re.fullmatch(r'tensix_instruction\(pack_u16\((\w+), TT_OP_SFPLOADI\((\d+)u, 10u, 0u\) >> 16\)\);',
-                               line):
-            low = instruction('SFPLOADI', [m[2], '10', '0'])
-            lines.append(f'    push(pack_u16({name(m[1], consts)}, {low}.word() >> 16));{comment}')
-        elif m := re.fullmatch(r'tensix_instruction\(TT_OP_SFPLOADI\((\d+)u, (\d+)u, \((\w+) >> 16\)\)\);', line):
-            lines.append(f'    push({instruction("SFPLOADI", [m[1], m[2], f"{name(m[3], consts)} >> 16"])});{comment}')
-        else:
-            raise ValueError(f'unhandled line: {raw}')
+        consts = f.consts
+        generics = '<' + ', '.join(f'const {c.upper()}: u32' for c in consts) + '>' if consts else ''
+        lines += [f'// {h}' for h in f.header]
+        lines += ['#[inline(always)]', f'pub fn {f.name}{generics}({", ".join(f"{p}: u32" for p in f.params)}) {{']
+        for x, limit, message in f.checks:
+            lines.append(f'    const {{ assert!({rust_check(x, limit, consts)}, "{message}") }};')
+        for i in f.code:
+            note = f' // {i.note}' if i.note else ''
+            if i.runtime and i.name == 'SFPLOADI' and i.fields[1] == 10:
+                # The low half of a run-time immediate: the instruction's upper half word with the value's lower one.
+                low = instruction('SFPLOADI', [i.fields[0], 10, 0], consts)
+                lines.append(f'    push(pack_u16({rust_expr(i.fields[2], consts)}, {low}.word() >> 16));{note}')
+            else:
+                lines.append(f'    {"push" if i.runtime else "tti!"}({instruction(i.name, i.fields, consts)});{note}')
+        lines.append('}')
+        if f.count is not None:
+            lines.append(f'pub const {f.name.upper()}_INSTRUCTION_COUNT: u32 = {f.count};')
     head = ['// Generated by tools/sfpu.py from src/fw/kernels.sfpu; do not edit.',
             '#![allow(clippy::identity_op, clippy::erasing_op, clippy::double_parens, dead_code, unused_imports, '
             'unused_parens)]',
@@ -419,7 +297,7 @@ class Compiler:
 
     def scalar(self, node):
         if isinstance(node, ast.Constant) and type(node.value) is int and 0 <= node.value <= 0xffffffff:
-            return f"{node.value}u"
+            return node.value
         if isinstance(node, ast.Name):
             if node.id in self.scalars:
                 return self.scalars[node.id]
@@ -427,11 +305,10 @@ class Compiler:
                 return node.id
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("add32", "sub32"):
             if len(node.args) != 2 or node.keywords:
-                self.fail(node, "add32/sub32 require two positional uint32_t operands")
+                self.fail(node, "add32/sub32 require two positional u32 operands")
             a, b = (self.scalar(arg) for arg in node.args)
-            operator = "+" if node.func.id == "add32" else "-"
-            return f"(uint32_t({a}) {operator} uint32_t({b}))"
-        self.fail(node, "expected a uint32_t parameter, literal, or add32/sub32 expression")
+            return Wrap("+" if node.func.id == "add32" else "-", a, b)
+        self.fail(node, "expected a u32 parameter, literal, or add32/sub32 expression")
 
     def address(self, node):
         if self.is_scalar(node):
@@ -470,8 +347,7 @@ class Compiler:
         # Bound signed intermediate arithmetic for every legal template parameter.
         if abs(constant) + 1023 * sum(abs(v) for v in terms.values()) >= 2**63 - 1:
             self.fail(node, "offset expression exceeds signed 64-bit arithmetic")
-        expr = "(" + " + ".join([f"{constant}LL"] +
-                                  [f"{v}LL * int64_t({k})" for k, v in terms.items()]) + ")"
+        expr = Affine(constant, tuple(terms.items()))
         if set(terms) & set(self.offsets):
             self.runtime_offsets.add(expr)
         else:
@@ -494,7 +370,7 @@ class Compiler:
         except SyntaxError as e:
             raise CompileError(f"{filename}:{e.lineno}: {e.msg}") from None
         names = set()
-        output = []
+        fragments = []
         self.records = []
         helpers = {}
         for n in ast.walk(tree):
@@ -601,13 +477,12 @@ class Compiler:
             if fn.name in helpers:
                 continue
             fn.body = expand(fn.body)
-            code = self.function(ast.fix_missing_locations(fn))
-            listing = instructions(code.split("\n"))
-            missed = sfpu_timing([i[:2] for i in listing])[1] if type(listing) is list else []
+            fragment = self.function(ast.fix_missing_locations(fn))
+            missed = sfpu_timing([(i.name, i.fields) for i in fragment.code])[1]
             if missed:
                 self.fail(fn, f"timing check: {missed[0]}")
-            output.append(code)
-        return "\n\n".join(output) + "\n"
+            fragments.append(fragment)
+        return fragments
 
     def function(self, fn):
         if (len(fn.decorator_list) != 1 or not isinstance(fn.decorator_list[0], ast.Call)):
@@ -632,7 +507,7 @@ class Compiler:
         if not isinstance(constants, dict) or any(type(r) is not int or r not in range(11, 15) or
                                                 type(v) is not int or not 0 <= v <= 0xffffffff
                                                 for r, v in constants.items()):
-            self.fail(dec, "constants must map LRegs 11..14 to uint32_t bit patterns")
+            self.fail(dec, "constants must map LRegs 11..14 to u32 bit patterns")
         self.constant_values = {8: 0x3f56594b, 9: 0, 10: 0x3f800000, **constants}
         self.templates = contract.get("templates", ())
         self.offsets = contract.get("offsets", ())
@@ -804,29 +679,23 @@ class Compiler:
         for v in returned:
             if v.op == "input":
                 live[v.reg] = v
-        lines = [f"// inputs={inputs!r}; outputs={outputs!r}; preserve={tuple(preserve)!r}",
-                 "// Requires all lanes enabled and unconditional execution; caller owns Dst/configuration and engine waits.",
-                 f"static inline void {fn.name}({', '.join('uint32_t ' + n for n in runtime) or 'void'}) {{"]
+        header = [f"inputs={inputs!r}; outputs={outputs!r}; preserve={tuple(preserve)!r}"]
         if constants:
-            lines.insert(1, "// Caller supplies constants: " +
-                         ", ".join(f"LReg{r}=0x{v:08x}" for r, v in sorted(constants.items())))
+            header.append("Caller supplies constants: " +
+                          ", ".join(f"LReg{r}=0x{v:08x}" for r, v in sorted(constants.items())))
+        header.append("Requires all lanes enabled and unconditional execution; caller owns Dst/configuration and "
+                      "engine waits.")
         clobbers = set()
-        if self.templates or self.addrmods:
-            lines.insert(-1, "template<" + ", ".join(f"uint32_t {n}" for n in (*self.templates, *self.addrmods)) + ">")
-            for n in self.templates:
-                lines.append(f'    static_assert({n} < 1024u, "Dst template parameter out of range");')
-            for n in self.addrmods:
-                lines.append(f'    static_assert({n} < 4u, "SFPU AddrMod out of range");')
-        for expr in sorted(self.offset_checks):
-            lines.append(f'    static_assert({expr} >= 0 && {expr} < 1024, "Dst offset out of range");')
+        checks = ([(n, 1024, "Dst template parameter out of range") for n in self.templates] +
+                  [(n, 4, "SFPU AddrMod out of range") for n in self.addrmods] +
+                  [(x, 1024, "Dst offset out of range")
+                   for x in sorted(self.offset_checks, key=lambda x: rust_check(x, 1024, self.templates))])
         # Unknown producers at the fragment boundary may be pending MAD results.
         pending = set(inputs.values())
-        instruction_count = 0
+        code = []
 
-        def tti(text):
-            nonlocal instruction_count
-            lines.append("    " + text)
-            instruction_count += 1
+        def tti(name, fields, note):
+            code.append(Instr(name, fields, False, note))
 
         for i, op in enumerate(self.ops):
             src = [v.reg for v in op.args]
@@ -849,12 +718,12 @@ class Compiler:
                         if scratch is None:
                             raise CompileError(f"{self.filename}:{op.line}: transpose operand shuffle needs a scratch LReg")
                         old = next(iter(moves))
-                        tti(f"TTI_SFPMOV(0u, {old}u, {scratch}u, 2u);")
+                        tti("SFPMOV", [0, old, scratch, 2], "")
                         moves = {d: scratch if s == old else s for d, s in moves.items()}
                         src.append(scratch)
                         continue
-                    tti(f"TTI_SFPMOV(0u, {moves.pop(ready)}u, {ready}u, 2u);")
-                tti(f"TTI_SFPTRANSP(0u, 0u, 0u, 0u); // line {op.line}")
+                    tti("SFPMOV", [0, moves.pop(ready), ready, 2], "")
+                tti("SFPTRANSP", [0, 0, 0, 0], f"line {op.line}")
                 clobbers.update(range(8))
                 pending = set()
                 continue
@@ -894,21 +763,20 @@ class Compiler:
                 nonlocal pending
                 if ((name == "SFPSHFT2" and fields[1] in pending) or
                         (name == "SFPSWAP" and pending.intersection(fields[1:3]))):
-                    tti("TTI_SFPNOP; // BH missed MAD dependency gap")
-                operands = ', '.join(str(x) + 'u' if isinstance(x, int) else x for x in fields)
+                    tti("SFPNOP", [], "BH missed MAD dependency gap")
                 if ((name in ("SFPLOAD", "SFPSTORE") and op.offset in self.runtime_offsets) or
-                        (name == "SFPLOADI" and isinstance(op.offset, str))):
+                        (name == "SFPLOADI" and type(op.offset) is not int)):
                     if replay:
                         self.fail(fn, "replay bodies require compile-time instruction operands")
-                    lines.append(f"    tensix_instruction(TT_OP_{name}({operands})); // line {op.line}")
+                    code.append(Instr(name, fields, True, f"line {op.line}"))
                 else:
-                    tti(f"TTI_{name}({operands}); // line {op.line}")
+                    tti(name, fields, f"line {op.line}")
                 pending = ({fields[3]} if name in ("SFPADD", "SFPMUL", "SFPMAD") else
                            {fields[1]} if name in ("SFPADDI", "SFPMULI") else set())
 
             if op.op == "setrwc":
                 # Matrix-unit issue is not a guaranteed SFPU dependency gap.
-                tti(f"TTI_SETRWC(0u, 0u, {op.offset}u, 0u, 0u, 4u); // line {op.line}")
+                tti("SETRWC", [0, 0, op.offset, 0, 0, 4], f"line {op.line}")
                 continue
             if op.op == "end":
                 emit("SFPENCC", [0, 0, 0, 10])
@@ -926,10 +794,9 @@ class Compiler:
                     emit("SFPMOV", [0, src[-1], op.reg, 2 if op.op == "copy" else 0])
                 continue
             if op.op == "sfploadi":
-                if isinstance(op.offset, str):
-                    emit("SFPLOADI", [op.reg, 8, f"({op.offset} >> 16)"])
-                    lines.append(f"    tensix_instruction(pack_u16({op.offset}, "
-                                 f"TT_OP_SFPLOADI({op.reg}u, 10u, 0u) >> 16)); // line {op.line}")
+                if type(op.offset) is not int:
+                    emit("SFPLOADI", [op.reg, 8, High(op.offset)])
+                    code.append(Instr("SFPLOADI", [op.reg, 10, op.offset], True, f"line {op.line}"))
                 elif op.offset & 65535:
                     emit("SFPLOADI", [op.reg, 8, op.offset >> 16])
                     emit("SFPLOADI", [op.reg, 10, op.offset & 65535])
@@ -974,16 +841,17 @@ class Compiler:
             else:
                 raise AssertionError(op.op)
             emit(op.op.upper(), fields)
-        lines.append("}")
+        count = None
         if replay:
-            if not 1 <= instruction_count <= 32:
+            count = sum(not i.runtime for i in code)
+            if not 1 <= count <= 32:
                 self.fail(fn, "replay bodies require 1..32 instructions")
-            lines.append(f"static constexpr uint32_t {fn.name}_instruction_count = {instruction_count}u;")
-        lines.insert(1, f"// Written LRegs (including outputs): {sorted(clobbers)}")
-        self.records.append(self.effects(fn, lines, inputs, outputs, preserve, constants, replay))
-        return "\n".join(lines)
+        header.insert(1, f"Written LRegs (including outputs): {sorted(clobbers)}")
+        self.records.append(self.effects(fn, code, inputs, outputs, preserve, constants, replay))
+        return Fragment(fn.name, header, (*self.templates, *self.addrmods), runtime, checks, code, sorted(clobbers),
+                        count)
 
-    def effects(self, fn, lines, inputs, outputs, preserve, constants, replay):
+    def effects(self, fn, code, inputs, outputs, preserve, constants, replay):
         # Derived from the emitted instructions alone, not from allocation. Each LReg
         # carries the entry LRegs its active and inactive lanes may depend on.
         deps = {r: ({r}, {r}) for r in range(15)}
@@ -994,14 +862,13 @@ class Compiler:
         counts = {"static": 0, "runtime": 0, "SFPMOV": 0, "SFPNOP": 0}
         name = fn.name + (f"<{', '.join((*self.templates, *self.addrmods))}>" if self.templates or self.addrmods else "")
 
-        def offset(text):
-            if type(text) is int:
-                return str(text)
-            m = re.fullmatch(r"\((-?\d+)LL((?: \+ -?\d+LL \* int64_t\(\w+\))+)\)", text)
-            if not m:
-                return text
-            terms = [f"{k} * {n}" if k != "1" else n for k, n in re.findall(r"(-?\d+)LL \* int64_t\((\w+)\)", m[2])]
-            return " + ".join(terms + ([m[1]] if m[1] != "0" else []))
+        def offset(x):
+            if isinstance(x, Affine):
+                terms = [f"{k} * {n}" if k != 1 else n for n, k in x.terms]
+                return " + ".join(terms + ([str(x.constant)] if x.constant else []))
+            if isinstance(x, Wrap):
+                return f"({offset(x.a)} {x.op} {offset(x.b)})"
+            return str(x)
 
         def read(*regs, lanewise=True):
             return set().union(*(deps[r][0] if lanewise else deps[r][0] | deps[r][1] for r in regs))
@@ -1013,10 +880,8 @@ class Compiler:
             halves.pop(reg, None)
             deps[reg] = (sources, sources) if flags is None else (sources | flags, deps[reg][1])
 
-        code = instructions(lines)
-        if type(code) is str:
-            return f"{name}\n  opaque: unrecognized line {code!r}"
-        for op, fields, runtime in code:
+        for i in code:
+            op, fields, runtime = i.name, i.fields, i.runtime
             counts["runtime" if runtime else "static"] += 1
             counts[op] = counts.get(op, 0) + 1
             mod = fields[-1] if fields else None
@@ -1319,30 +1184,46 @@ def squares(acc0, acc1):
 
 
 class Tests(unittest.TestCase):
-    def emitted(self, code, name, **values):
-        """Fragment `name`'s instructions as (mnemonic, fields, run-time), each field computed as the C++ form would
-        for these template and argument values (uint32_t arithmetic wraps), after checking its static_asserts."""
-        lines = code.split("\n")
-        start = next(i for i, line in enumerate(lines) if line.startswith(f"static inline void {name}("))
-        block = lines[start:lines.index("}", start) + 1]
-        # A run-time immediate's low half: pack_u16(x, TT_OP_SFPLOADI(r, 10, 0) >> 16) is TT_OP_SFPLOADI(r, 10, x).
-        block = [re.sub(r"pack_u16\((.*), TT_OP_SFPLOADI\((\d+u), 10u, 0u\) >> 16\)", r"TT_OP_SFPLOADI(\2, 10u, \1)", line)
-                 for line in block]
+    @staticmethod
+    def ops(fragments, nops=True):
+        """The fragments' instructions as (mnemonic, fields)."""
+        return [(i.name, i.fields) for f in fragments for i in f.code if nops or i.name != "SFPNOP"]
 
-        def value(text):
-            text = re.sub(r"\b(\d+)(?:u|LL)\b", r"\1", str(text)).replace("int64_t(", "(")
-            text = text.replace("&&", " and ").replace("uint32_t(", "_u32(")
-            return eval(text, {"_u32": lambda x: x & 0xFFFFFFFF}, dict(values))
+    @staticmethod
+    def names(fragments):
+        return [i.name for f in fragments for i in f.code]
 
-        for line in block:
-            if m := re.fullmatch(r"\s*static_assert\((.*), \".*\"\);", line):
-                self.assertTrue(value(m[1]), line)
+    def adjacent(self, fragments):
+        """Each instruction with the one after it."""
+        ops = self.ops(fragments)
+        return list(zip(ops, ops[1:]))
+
+    @staticmethod
+    def value(x, values):
+        """A field's value for these template and argument values (as the Rust computes it before `as u32`)."""
+        if type(x) is int:
+            return x
+        if isinstance(x, str):
+            return values[x]
+        if isinstance(x, Affine):
+            return x.constant + sum(k * values[n] for n, k in x.terms)
+        if isinstance(x, Wrap):
+            a, b = Tests.value(x.a, values), Tests.value(x.b, values)
+            return (a + b if x.op == "+" else a - b) & 0xFFFFFFFF
+        return Tests.value(x.value, values) >> 16
+
+    def emitted(self, fragments, name, **values):
+        """Fragment `name`'s instructions as (mnemonic, fields, run-time), each field computed for these template and
+        argument values, after checking its const assertions."""
+        fragment = next(f for f in fragments if f.name == name)
+        for x, limit, message in fragment.checks:
+            self.assertTrue(0 <= self.value(x, values) < limit, message)
         result = []
-        for mnemonic, fields, runtime in instructions(block):
-            fields = [value(f) for f in fields]
-            if mnemonic == "SFPLOADI":
+        for i in fragment.code:
+            fields = [self.value(x, values) for x in i.fields]
+            if i.name == "SFPLOADI":
                 fields[2] &= 0xFFFF  # the 16-bit immediate (pack_u16 takes the low half)
-            result.append((mnemonic, fields, runtime))
+            result.append((i.name, fields, i.runtime))
         return result
 
     def test_helper_composition(self):
@@ -1363,10 +1244,8 @@ def f(a,b):
 '''
         inline = entry.replace('    value = outer(sfpadd(a,b), temporary)',
                                '    x = sfpadd(a,b)\n    t = sfpmul(x,x)\n    value = sfpadd(t,temporary)')
-        instructions = lambda code: re.findall(r'TTI_\w+\([^;]+;', code)
-        self.assertEqual(instructions(Compiler().compile(helper + entry)),
-                         instructions(Compiler().compile(inline)))
-        self.assertNotIn('void square_plus', Compiler().compile(helper + entry))
+        self.assertEqual(self.ops(Compiler().compile(helper + entry)), self.ops(Compiler().compile(inline)))
+        self.assertEqual([f.name for f in Compiler().compile(helper + entry)], ['f'])
         for call in ('outer(a)', 'outer(a,b,c=a)', 'outer(a,x=b)', 'outer(*a)'):
             with self.subTest(call=call), self.assertRaises(CompileError):
                 Compiler().compile(helper + entry.replace('outer(sfpadd(a,b), temporary)', call))
@@ -1387,12 +1266,11 @@ def mask(x, test):
         inline = ("@sfpu()\ndef f():\n    test=sfpload(2)\n    x=sfpload(0)\n"
                   "    result=x\n    with sfpiadd(test,0,cc='gte0'):\n        result=sfpmul(x,x)\n"
                   "    sfpstore(result,4)\n")
-        instructions = lambda code: re.findall(r'TTI_\w+\([^;]+;', code)
-        self.assertEqual(instructions(Compiler().compile(helper+entry)), instructions(Compiler().compile(inline)))
+        self.assertEqual(self.ops(Compiler().compile(helper+entry)), self.ops(Compiler().compile(inline)))
         composed = ("@sfpu_helper()\ndef identity(x):\n    return x\n"
                     "@sfpu()\ndef f():\n    x=sfpadd(sfpload(0),identity(sfpload(2)))\n    sfpstore(x,4)")
         plain = "@sfpu()\ndef f():\n    x=sfpadd(sfpload(0),sfpload(2))\n    sfpstore(x,4)"
-        self.assertEqual(instructions(Compiler().compile(composed)), instructions(Compiler().compile(plain)))
+        self.assertEqual(self.ops(Compiler().compile(composed)), self.ops(Compiler().compile(plain)))
 
     def test_transpose_mapping(self):
         for sources in ((0, 1, 2, 3), (1, 0, 3, 2), (4, 5, 6, 7),
@@ -1408,8 +1286,7 @@ def mask(x, test):
             before = [[r * 100 + lane for lane in range(32)] for r in range(8)]
             regs = [v[:] for v in before]
             stored = {}
-            for op, fields in re.findall(r'TTI_(\w+)\(([^)]*)\)', code):
-                a = [int(v.strip().removesuffix('u')) for v in fields.split(',')]
+            for op, a in self.ops(code, nops=False):
                 if op == 'SFPMOV':
                     regs[a[2]] = regs[a[1]][:]
                 elif op == 'SFPTRANSP':
@@ -1446,8 +1323,9 @@ def f():
     sfpstore(x, offset * 4 + 2)
 '''
         code = Compiler().compile(source)
-        self.assertIn('template<uint32_t offset>', code)
-        self.assertIn('TTI_SFPSTORE(9u, 3u, 0u, 1023u)', Compiler().compile('@sfpu()\ndef f():\n    sfpstore(ZERO, 1023)'))
+        self.assertEqual(code[0].consts, ('offset',))
+        self.assertEqual(self.ops(Compiler().compile('@sfpu()\ndef f():\n    sfpstore(ZERO, 1023)')),
+                         [('SFPSTORE', [9, 3, 0, 1023])])
         with self.assertRaisesRegex(CompileError, r'offset must be an integer in 0\.\.1023'):
             Compiler().compile('@sfpu()\ndef f():\n    sfpstore(ZERO, 1024)')
         for value, valid in ((0, True), (255, True), (256, False), (1024, False)):
@@ -1480,10 +1358,10 @@ def f(row):
     sfpstore(x,row-row+6)
 '''
         code = Compiler().compile(source)
-        self.assertIn('void f(uint32_t row)', code)
-        self.assertEqual(code.count('tensix_instruction(TT_OP_'), 2)
-        self.assertEqual(code.count('TTI_SFP'), 3)
-        self.assertNotIn('static_assert(row', code)
+        self.assertEqual(code[0].params, ('row',))
+        self.assertEqual([i.runtime for i in code[0].code].count(True), 2)
+        self.assertEqual([i.runtime for i in code[0].code].count(False), 3)
+        self.assertFalse([x for x, _, _ in code[0].checks if 'row' in repr(x)])
         for row in (0, 1, 127, 2047):
             self.assertEqual(self.emitted(code, 'f', base=16, step=3, row=row),
                              [('SFPLOAD', [0, 3, 3, 16], False), ('SFPSTORE', [0, 3, 3, row + 18], True),
@@ -1509,8 +1387,8 @@ def f(row):
                       f'    x={expr}\n    y=sfpshft2(x,mode="rotate")\n    sfpstore(y,0)')
             with self.subTest(expr=expr):
                 code = Compiler().compile(source)
-                self.assertEqual(code.count('TTI_SFPNOP;'), 1)
-                self.assertRegex(code, r'TTI_SFPNOP;[^\n]*\n    TTI_SFPSHFT2')
+                self.assertEqual(self.names(code).count('SFPNOP'), 1)
+                self.assertIn(('SFPNOP', 'SFPSHFT2'), [(a[0], b[0]) for a, b in self.adjacent(code)])
         for body, nops in (
             ('x=sfpshft2(a,mode="rotate")\n    x=sfpshft2(x,mode="rotate")', 1),
             ('x=sfpload(0)\n    x=sfpshft2(x,mode="rotate")', 0),
@@ -1520,60 +1398,56 @@ def f(row):
             with self.subTest(body=body):
                 code = Compiler().compile('@sfpu(inputs={"a":0,"b":1})\ndef f(a,b):\n    '
                                           + body + '\n    sfpstore(x,0)')
-                self.assertEqual(code.count('TTI_SFPNOP;'), nops)
+                self.assertEqual(self.names(code).count('SFPNOP'), nops)
 
     def test_add_immediate_fusion(self):
         for bits in (0, 0x80000000, 0x3f800000, 0x40000000, 0xbf800000):
             for expression in (f'sfpadd(a,sfploadi({bits}))', f'sfpadd(sfploadi({bits}),a)'):
                 code = Compiler().compile('@sfpu(inputs={"a":3},outputs={"b":3})\ndef f(a):\n'
                                           f'    b={expression}\n    return b')
-                self.assertIn(f'TTI_SFPADDI({bits >> 16}u, 3u, 0u)', code)
-                self.assertEqual(code.count('TTI_'), 1)
+                self.assertEqual(self.ops(code), [('SFPADDI', [bits >> 16, 3, 0])])
         for expression in ('sfpadd(a,sfploadi(0x3f800001))', 'sfpadd(a,sfploadi(0x7f800000))',
                            'sfpadd(a,sfploadi(0x7fc10000))', 'sfpadd(a,sfploadi(0x3f800000),negate_b=True)'):
             code = Compiler().compile('@sfpu(inputs={"a":0})\ndef f(a):\n'
                                       f'    b={expression}\n    sfpstore(b,0)')
-            self.assertIn('TTI_SFPADD(', code)
+            self.assertIn('SFPADD', self.names(code))
         code = Compiler().compile('@sfpu(inputs={"a":0})\ndef f(a):\n'
                                   '    b=sfpadd(a,sfploadi(0x3f800000))\n    sfpstore(a,0)\n    sfpstore(b,2)')
-        self.assertNotIn('TTI_SFPADDI', code)
+        self.assertNotIn('SFPADDI', self.names(code))
         code = Compiler().compile('@sfpu(inputs={"a":0},outputs={"b":4})\ndef f(a):\n'
                                   '    b=sfpadd(a,sfploadi(0x3f800000))\n    return b')
-        self.assertNotIn('TTI_SFPADDI', code)
+        self.assertNotIn('SFPADDI', self.names(code))
         code = Compiler().compile('@sfpu(inputs={"a":0})\ndef f(a):\n'
                                   '    k=sfploadi(0x40000000)\n    b=sfpadd(a,k)\n'
                                   '    c=sfpshft2(b,mode="rotate")\n    sfpstore(k,0)\n    sfpstore(c,2)')
-        self.assertIn('TTI_SFPLOADI', code)
-        self.assertIn('TTI_SFPADDI', code)
-        self.assertIn('TTI_SFPNOP;', code)
+        self.assertLessEqual({'SFPLOADI', 'SFPADDI', 'SFPNOP'}, set(self.names(code)))
         with self.assertRaises(CompileError):
             Compiler().compile('@sfpu()\ndef f():\n    sfpstore(FP32_ONE,0)')
         with self.assertRaises(CompileError):
             Compiler().compile('@sfpu(inputs={"a":0})\ndef f(a):\n    b=sfpaddi(a,0x3f80)\n    sfpstore(b,0)')
         code = Compiler().compile('@sfpu(inputs={"a":0})\ndef f(a):\n'
                                   '    b=sfpadd(a,sfploadi(0x41a00000))\n    sfpstore(a,0)\n    sfpstore(b,2)')
-        self.assertNotIn('TTI_SFPLOADI', code)
-        self.assertIn('TTI_SFPMOV(0u, 0u, 1u, 0u)', code)
-        self.assertIn('TTI_SFPADDI(16800u, 1u, 0u)', code)
+        self.assertNotIn('SFPLOADI', self.names(code))
+        self.assertIn(('SFPMOV', [0, 0, 1, 0]), self.ops(code))
+        self.assertIn(('SFPADDI', [16800, 1, 0]), self.ops(code))
 
     def test_multiply_immediate(self):
         for imm in (0, 0x8000, 0x3e00, 0x7f80, 0x7fc1, 0xffff):
             code = Compiler().compile('@sfpu(inputs={"a":4},outputs={"b":4})\ndef f(a):\n'
                                       f'    b=sfpmuli(a,imm={imm})\n    return b')
-            self.assertIn(f'TTI_SFPMULI({imm}u, 4u, 0u)', code)
-            self.assertNotIn('TTI_SFPMOV', code)
+            self.assertEqual(self.ops(code), [('SFPMULI', [imm, 4, 0])])
         code = Compiler().compile('@sfpu(inputs={"a":4})\ndef f(a):\n'
                                   '    b=sfpmuli(a,0x3e00)\n    sfpstore(a,0)\n    sfpstore(b,2)')
-        self.assertIn('TTI_SFPMOV(0u, 4u, 0u, 0u)', code)
-        self.assertIn('TTI_SFPMULI(15872u, 0u, 0u)', code)
+        self.assertIn(('SFPMOV', [0, 4, 0, 0]), self.ops(code))
+        self.assertIn(('SFPMULI', [15872, 0, 0]), self.ops(code))
         for imm in ('-1', '65536', 'True', '1.0', 'a'):
             with self.subTest(imm=imm), self.assertRaises(CompileError):
                 Compiler().compile('@sfpu(inputs={"a":0})\ndef f(a):\n'
                                    f'    b=sfpmuli(a,{imm})\n    sfpstore(b,0)')
         code = Compiler().compile('@sfpu(inputs={"a":0})\ndef f(a):\n'
                                   '    b=sfpmul(a,sfploadi(0x3e000000))\n    sfpstore(b,0)')
-        self.assertNotIn('TTI_SFPMULI', code)
-        self.assertIn('TTI_SFPMUL(', code)
+        self.assertNotIn('SFPMULI', self.names(code))
+        self.assertIn('SFPMUL', self.names(code))
 
     def test_replay(self):
         code = Compiler().compile('''@sfpu(replay=True, templates=('row',), inputs={'x':0}, outputs={'y':4}, preserve=(0,))
@@ -1583,19 +1457,18 @@ def body(x):
     setrwc(dst=0)
     return y
 ''')
-        self.assertIn('TTI_SFPNOP;', code)
-        count = len(re.findall(r'^    TTI_', code, re.M))
-        self.assertIn(f'body_instruction_count = {count}u;', code)
-        self.assertNotIn('tensix_instruction(', code)
+        self.assertIn('SFPNOP', self.names(code))
+        self.assertEqual(code[0].count, len(code[0].code))
+        self.assertFalse([i for i in code[0].code if i.runtime])
         code = Compiler().compile('@sfpu(replay=True)\ndef f():\n    sfpstore(sfploadi(0xdeadbeef),0)')
-        self.assertIn('f_instruction_count = 3u;', code)
+        self.assertEqual(code[0].count, 3)
         code = Compiler().compile("@sfpu(replay=True,inputs={'x':0},outputs={'y':1},preserve=(0,))\n"
                                   "def f(x):\n    y=x\n    return y")
-        self.assertIn('TTI_SFPMOV', code)
-        self.assertIn('f_instruction_count = 1u;', code)
+        self.assertEqual(self.ops(code), [('SFPMOV', [0, 0, 1, 2])])
+        self.assertEqual(code[0].count, 1)
         code = Compiler().compile('@sfpu(replay=True)\ndef f():\n    '
                                   + '\n    '.join(['sfpstore(ZERO,0)'] * 32))
-        self.assertIn('f_instruction_count = 32u;', code)
+        self.assertEqual(code[0].count, 32)
         for contract, args, body in (
                 ('replay=1', '', 'sfpstore(ZERO,0)'),
                 ("replay=True,bits=('x',)", 'x', 'sfpstore(sfploadi(x),0)'),
@@ -1610,8 +1483,8 @@ def body(x):
     def test_runtime_bits(self):
         code = Compiler().compile("@sfpu(bits=('pattern',),outputs={'x':3})\ndef f(pattern):\n"
                                   "    x=sfploadi(pattern)\n    return x")
-        self.assertEqual(code.count('tensix_instruction(TT_OP_SFPLOADI'), 1)
-        self.assertIn('pack_u16(pattern, TT_OP_SFPLOADI(3u, 10u, 0u) >> 16)', code)
+        self.assertEqual([(i.name, i.fields, i.runtime) for i in code[0].code],
+                         [('SFPLOADI', [3, 8, High('pattern')], True), ('SFPLOADI', [3, 10, 'pattern'], True)])
         for value in (0, 1, 0x80000000, 0x3f800000, 0x7f800000, 0x7fc12345, 0xffffffff):
             self.assertEqual(self.emitted(code, 'f', pattern=value),
                              [('SFPLOADI', [3, 8, value >> 16], True), ('SFPLOADI', [3, 10, value & 65535], True)])
@@ -1678,15 +1551,14 @@ def g():
     sfpstore(x,0)
 """
         code = Compiler().compile(source)
-        first, second = code.split('static inline void g')
-        self.assertIn('LReg11=0x3e2aaaab', first)
-        self.assertIn('TTI_SFPSTORE(11u, 3u, 0u, 0u)', first)
-        self.assertNotIn('TTI_SFPLOADI', first)
-        self.assertEqual(second.count('TTI_SFPLOADI'), 2)
+        first, second = code
+        self.assertIn('Caller supplies constants: LReg11=0x3e2aaaab', first.header)
+        self.assertEqual(self.ops([first]), [('SFPSTORE', [11, 3, 0, 0])])
+        self.assertEqual(self.names([second]).count('SFPLOADI'), 2)
         code = Compiler().compile('@sfpu(constants={12:0x3e2aaaab})\ndef f():\n'
                                   '    x=sfpmuli(sfploadi(0x3e2aaaab),0x4000)\n    sfpstore(x,0)')
-        self.assertIn('TTI_SFPMOV(0u, 12u, 0u, 0u)', code)
-        self.assertNotIn('TTI_SFPCONFIG', code)
+        self.assertIn(('SFPMOV', [0, 12, 0, 0]), self.ops(code))
+        self.assertNotIn('SFPCONFIG', self.names(code))
         for contract in ('constants={10:0}', 'constants={15:0}', 'constants={11:-1}',
                          'constants={11:True}', 'constants={11:0x100000000}', 'constants=[]',
                          'constants={11:0,11:1}', 'constants={11:0},inputs={"x":11}'):
@@ -1696,13 +1568,10 @@ def g():
     def test_constant_outputs(self):
         code = Compiler().compile('@sfpu(outputs={"a":4,"b":5})\ndef f():\n'
                                   '    a=ZERO\n    b=ZERO\n    return a,b')
-        self.assertEqual(code.count('TTI_'), 2)
-        self.assertIn('TTI_SFPMOV(0u, 9u, 4u, 2u)', code)
-        self.assertIn('TTI_SFPMOV(0u, 9u, 5u, 2u)', code)
+        self.assertEqual(self.ops(code), [('SFPMOV', [0, 9, 4, 2]), ('SFPMOV', [0, 9, 5, 2])])
         code = Compiler().compile('@sfpu(inputs={"x":2}, outputs={"y":4}, preserve=(2,))\n'
                                   'def f(x):\n    y=x\n    return y')
-        self.assertEqual(code.count('TTI_'), 1)
-        self.assertIn('TTI_SFPMOV(0u, 2u, 4u, 2u)', code)
+        self.assertEqual(self.ops(code), [('SFPMOV', [0, 2, 4, 2])])
 
     def test_subvector_reduction(self):
         source = Path(__file__).resolve().parents[1] / 'src/fw/kernels.sfpu'
@@ -1713,16 +1582,14 @@ def test_reduce(x):
     x=reduce_subvec_sum(x)
     return x
 ''')
-        self.assertEqual(code.count('TTI_SFPNOP;'), 3)
-        self.assertEqual(code.count('TTI_SFPSHFT2('), 7)
-        self.assertEqual(code.count('TTI_SFPADD('), 3)
-        self.assertNotIn('TTI_SFPMOV(', code)
-        self.assertIn('Written LRegs (including outputs): [0, 4]', code)
+        names = self.names(code)
+        self.assertEqual((names.count('SFPNOP'), names.count('SFPSHFT2'), names.count('SFPADD')), (3, 7, 3))
+        self.assertNotIn('SFPMOV', names)
+        self.assertEqual([f.written for f in code], [[0, 4]])
         regs = {r: [100*r + lane for lane in range(32)] for r in range(8)}
         before = {r: v.copy() for r, v in regs.items()}
         expected = [sum(before[4][lane & ~7:(lane & ~7) + 8]) for lane in range(32)]
-        for op, operands in re.findall(r'TTI_(\w+)\(([^)]*)\)', code):
-            a = [int(x.strip().removesuffix('u')) for x in operands.split(',')]
+        for op, a in self.ops(code, nops=False):
             if op == 'SFPSHFT2':
                 values = regs[a[1]]
                 regs[a[2]] = [values[(lane & ~7) + ((lane - 1) & 7)] for lane in range(32)]
@@ -1738,11 +1605,9 @@ def test_reduce(x):
         nodes = [n for n in ast.parse(source.read_text()).body
                  if n.name in ('reduce_subvec_sum', 'sfpu_squares_reduce_body')]
         code = Compiler().compile('\n'.join(ast.unparse(n) for n in nodes))
-        self.assertEqual(re.findall(r'TTI_(\w+)\(', code)[0], 'SETRWC')
-        self.assertEqual(code.count('TTI_SFPADD('), 7)
-        self.assertEqual(code.count('TTI_SFPMOV('), 3)
-        self.assertEqual(code.count('TTI_SFPSHFT2('), 7)
-        self.assertEqual(code.count('TTI_SFPNOP;'), 3)
+        names = self.names(code)
+        self.assertEqual(names[0], 'SETRWC')
+        self.assertEqual([names.count(n) for n in ('SFPADD', 'SFPMOV', 'SFPSHFT2', 'SFPNOP')], [7, 3, 7, 3])
         # Symbolic adds verify operand order and grouping, not just the total sum.
         regs = [[(r, lane) for lane in range(32)] for r in range(8)]
         def add(a, b):
@@ -1754,8 +1619,7 @@ def test_reduce(x):
             expected = [add(expected[(lane & ~7) + ((lane-shift) & 7)], expected[lane])
                         for lane in range(32)]
         stored = {}
-        for op, fields in re.findall(r'TTI_(\w+)\(([^)]*)\)', code):
-            a = [int(v.strip().removesuffix('u')) for v in fields.split(',')]
+        for op, a in self.ops(code, nops=False):
             if op == 'SETRWC':
                 self.assertEqual(a, [0, 0, 0, 0, 0, 4])
             elif op == 'SFPMOV':
@@ -1839,9 +1703,9 @@ def f(x):
     sfpstore(x,0)
     return x
 ''')
-            self.assertEqual(re.findall(r'TTI_(\w+)\(', code), ['SFPSTORE', 'SETRWC', 'SFPSTORE'])
-            self.assertIn(f'TTI_SETRWC(0u, 0u, {dst}u, 0u, 0u, 4u)', code)
-            self.assertIn('Written LRegs (including outputs): []', code)
+            self.assertEqual(self.ops(code), [('SFPSTORE', [3, 3, 0, 2]), ('SETRWC', [0, 0, dst, 0, 0, 4]),
+                                              ('SFPSTORE', [3, 3, 0, 0])])
+            self.assertEqual(code[0].written, [])
         helper = '''@sfpu_helper()
 def reset(x):
     setrwc(dst=0)
@@ -1854,7 +1718,8 @@ def f(x):
     x=sfpshft2(x,mode='rotate')
     sfpstore(x,0)
 ''')
-        self.assertRegex(code, r'TTI_SETRWC[^\n]*\n    TTI_SFPNOP;[^\n]*\n    TTI_SFPSHFT2')
+        names = self.names(code)
+        self.assertEqual(names[names.index('SETRWC'):][:3], ['SETRWC', 'SFPNOP', 'SFPSHFT2'])
         for statement in ('setrwc()', 'setrwc(0)', 'setrwc(dst=-1)', 'setrwc(dst=16)',
                           'setrwc(dst=True)', 'setrwc(dst=x)', 'setrwc(dst=0,srca=0)',
                           'x=setrwc(dst=0)', 'x=sfpmul(x,setrwc(dst=0))',
@@ -1869,17 +1734,17 @@ def f(x):
             code = Compiler().compile('@sfpu(inputs={"x":3},outputs={"y":5})\ndef f(x):\n'
                                       f'    y={op}(x)\n    return y')
             modifier = 0 if op == "sfprecip" else 1
-            self.assertIn(f'TTI_{instruction}(0u, 3u, 5u, {modifier}u)', code)
+            self.assertEqual(self.ops(code), [(instruction, [0, 3, 5, modifier])])
         for op, modifier in (("sfpmin", 1), ("sfpmax", 9)):
             code = Compiler().compile('@sfpu(inputs={"x":0,"bound":11})\ndef f(x,bound):\n'
                                       f'    sfpstore({op}(sfpmul(x,x),bound),0)')
-            self.assertRegex(code, rf'TTI_SFPNOP;[^\n]*\n    TTI_SFPSWAP\(0u, 11u, 0u, {modifier}u\)')
+            self.assertIn((('SFPNOP', []), ('SFPSWAP', [0, 11, 0, modifier])), self.adjacent(code))
             code = Compiler().compile('@sfpu(inputs={"m":5},outputs={"m":5})\ndef f(m):\n'
                                       f'    m={op}(m,sfpload(0))\n    m={op}(m,sfpload(2))\n    return m')
-            self.assertEqual(re.findall(r'TTI_SFP\w+\([^)]*\)', code),
-                             ['TTI_SFPLOAD(0u, 3u, 0u, 0u)', f'TTI_SFPSWAP(0u, 0u, 5u, {modifier}u)',
-                              'TTI_SFPLOAD(0u, 3u, 0u, 2u)', f'TTI_SFPSWAP(0u, 0u, 5u, {modifier}u)'])
-            self.assertIn('Written LRegs (including outputs): [0, 5]', code)
+            self.assertEqual(self.ops(code, nops=False),
+                             [('SFPLOAD', [0, 3, 0, 0]), ('SFPSWAP', [0, 0, 5, modifier]),
+                              ('SFPLOAD', [0, 3, 0, 2]), ('SFPSWAP', [0, 0, 5, modifier])])
+            self.assertEqual(code[0].written, [0, 5])
             for body in (f'sfpstore({op}(x,y),0)\n    sfpstore(y,2)', f'sfpstore({op}(x,x),0)'):
                 with self.assertRaises(CompileError):
                     Compiler().compile('@sfpu(inputs={"x":0,"y":1})\ndef f(x,y):\n    ' + body)
@@ -1889,14 +1754,13 @@ def f(x):
         for cc, modifier in (("lt0", 0), ("gte0", 4), ("eq0", 6), ("ne0", 2)):
             code = Compiler().compile('@sfpu(inputs={"x":3})\ndef f(x):\n'
                                       f'    with sfpsetcc(x,cc="{cc}"):\n        sfpstore(x,0)')
-            self.assertIn(f'TTI_SFPSETCC(0u, 3u, 0u, {modifier}u)', code)
+            self.assertIn(('SFPSETCC', [0, 3, 0, modifier]), self.ops(code))
 
     def test_set_sign(self):
         for sign in (0, 1):
             code = Compiler().compile('@sfpu(inputs={"x":3},outputs={"y":5})\ndef f(x):\n'
                                       f'    y=sfpsetsgn(x,sign={sign})\n    return y')
-            self.assertIn(f'TTI_SFPSETSGN({sign}u, 3u, 5u, 1u)', code)
-            self.assertNotIn('TTI_SFPMOV', code)
+            self.assertEqual(self.ops(code), [('SFPSETSGN', [sign, 3, 5, 1])])
         for options in ('', 'sign=-1', 'sign=2', 'sign=True', 'sign=x', 'sign="negative"'):
             with self.subTest(options=options), self.assertRaises(CompileError):
                 Compiler().compile('@sfpu(inputs={"x":0})\ndef f(x):\n'
@@ -1905,10 +1769,10 @@ def f(x):
     def test_round(self):
         code = Compiler().compile('@sfpu(inputs={"x":0})\ndef f(x):\n'
                                   '    sfpstore(sfpround(x,fmt="bf16",rounding="nearest"),0)')
-        self.assertIn('TTI_SFP_STOCH_RND(0u, 0u, 9u, 0u, 0u, 1u)', code)
+        self.assertIn(('SFP_STOCH_RND', [0, 0, 9, 0, 0, 1]), self.ops(code))
         code = Compiler().compile('@sfpu(inputs={"x":3},outputs={"y":5})\ndef f(x):\n'
                                   '    y=sfpround(x,fmt="bf16",rounding="nearest")\n    return y')
-        self.assertIn('TTI_SFP_STOCH_RND(0u, 0u, 9u, 3u, 5u, 1u)', code)
+        self.assertEqual(self.ops(code), [('SFP_STOCH_RND', [0, 0, 9, 3, 5, 1])])
         for options in ('', 'fmt="bf16"', 'fmt="fp32",rounding="nearest"',
                         'fmt="bf16",rounding="stochastic"'):
             with self.subTest(options=options), self.assertRaises(CompileError):
@@ -1919,7 +1783,7 @@ def f(x):
         for flag, modifier in (("True", 2), ("False", 0)):
             code = Compiler().compile('@sfpu(inputs={"a":0,"b":1})\ndef f(a,b):\n'
                                       f'    sfpstore(sfpadd(a,b,negate_b={flag}),0)')
-            self.assertIn(f"TTI_SFPADD(10u, 0u, 1u, 0u, {modifier}u)", code)
+            self.assertIn(("SFPADD", [10, 0, 1, 0, modifier]), self.ops(code))
         for option in ('negate_b=1', 'negate_b="True"', 'mode="sub"'):
             with self.subTest(option=option), self.assertRaises(CompileError):
                 Compiler().compile('@sfpu()\ndef f():\n'
@@ -1936,14 +1800,13 @@ def f(x,test):
     return x
 '''
         code = Compiler().compile(source)
-        instructions = re.findall(r"TTI_(\w+)\(([^)]*)\)", code)
+        instructions = self.ops(code, nops=False)
         for test in (-1, 0, 1):
             regs = {i: 100+i for i in range(15)}
             regs.update({0: 3, 1: test, 9: 0, 10: 1})
             active = True
             dst = {}
-            for op, operands in instructions:
-                a = [int(x.strip().removesuffix("u")) for x in operands.split(",")]
+            for op, a in instructions:
                 if op == "SFPENCC":
                     active = True
                 elif op == "SFPMOV":
@@ -1975,13 +1838,12 @@ def f(x,test):
                           "    old=x\n    with sfpsetcc(test,cc='lt0'):\n"
                           f"        x={arithmetic}\n    sfpstore(x,0)\n" + suffix)
                 code = Compiler().compile(source)
-                self.assertEqual("TTI_SFPMOV" in code, copies)
+                self.assertEqual("SFPMOV" in self.names(code), copies)
                 for test in (-1, 0, 1):
                     regs = {0: 3, 1: 4, 2: test, 9: 0, 10: 1}
                     dst = {}
                     active = True
-                    for op, operands in re.findall(r"TTI_(\w+)\(([^)]*)\)", code):
-                        a = [int(x.strip().removesuffix("u")) for x in operands.split(",")]
+                    for op, a in self.ops(code, nops=False):
                         if op == "SFPENCC":
                             active = True
                         elif op == "SFPSETCC":
@@ -2018,12 +1880,11 @@ def f(x,test):
                      0xffff0000, 1, 0x3f800001, 0xdeadbeef, 0xffffffff):
             code = Compiler().compile(f'@sfpu(outputs={{"x":3}})\ndef f():\n'
                                       f'    x=sfploadi({bits})\n    return x')
-            loads = re.findall(r'TTI_SFPLOADI\((\d+)u, (\d+)u, (\d+)u\)', code)
+            loads = [fields for name, fields in self.ops(code) if name == 'SFPLOADI']
             self.assertEqual(len(loads), 2 if bits & 65535 else 1)
             value = 0xdeadbeef
             for reg, mode, imm in loads:
-                self.assertEqual(int(reg), 3)
-                mode, imm = int(mode), int(imm)
+                self.assertEqual(reg, 3)
                 if mode == 0:
                     value = imm << 16
                 elif mode == 8:
@@ -2035,11 +1896,10 @@ def f(x,test):
         for bits, reg in ((0, 9), (0x3f800000, 10), (0x3f56594b, 8)):
             source = f'@sfpu()\ndef f():\n    x=sfploadi({bits})\n    sfpstore(x,0)'
             code = Compiler().compile(source)
-            self.assertEqual(code.count('TTI_'), 1)
-            self.assertIn(f'TTI_SFPSTORE({reg}u, 3u, 0u, 0u)', code)
+            self.assertEqual(self.ops(code), [('SFPSTORE', [reg, 3, 0, 0])])
             code = Compiler().compile(f'@sfpu()\ndef f():\n    x=sfpmuli(sfploadi({bits}),0x4000)\n    sfpstore(x,0)')
-            self.assertIn(f'TTI_SFPMOV(0u, {reg}u, 0u, 0u)', code)
-            self.assertIn('TTI_SFPMULI(16384u, 0u, 0u)', code)
+            self.assertIn(('SFPMOV', [0, reg, 0, 0]), self.ops(code))
+            self.assertIn(('SFPMULI', [16384, 0, 0]), self.ops(code))
         with self.assertRaises(CompileError):
             Compiler().compile('@sfpu()\ndef f():\n    x=bits32(0)')
         with self.assertRaises(CompileError):
@@ -2053,9 +1913,8 @@ def f(a,e):
     x=sfpsetexp(a,e)
     sfpstore(x,2)
 ''')
-        self.assertIn("TTI_SFPLOADI(2u, 8u, 57005u)", code)
-        self.assertIn("TTI_SFPLOADI(2u, 10u, 48879u)", code)
-        self.assertIn("TTI_SFPSETEXP(0u, 0u, 1u, 0u)", code)
+        for op in (("SFPLOADI", [2, 8, 57005]), ("SFPLOADI", [2, 10, 48879]), ("SFPSETEXP", [0, 0, 1, 0])):
+            self.assertIn(op, self.ops(code))
 
     def test_nested_and_boundaries(self):
         result = Compiler().compile('''@sfpu(inputs={"a":0,"c":1,"g":2,"e":3}, outputs={"out":0}, preserve=(7,))
@@ -2063,9 +1922,8 @@ def f(a,c,g,e):
     out=sfpmad(c,g,sfpmul(a,e))
     return out
 ''')
-        self.assertIn("TTI_SFPMUL(0u, 3u, 9u, 0u, 0u)", result)
-        self.assertIn("TTI_SFPMAD(1u, 2u, 0u, 0u, 0u)", result)
-        self.assertIn("Written LRegs (including outputs): [0]", result)
+        self.assertEqual(self.ops(result), [("SFPMUL", [0, 3, 9, 0, 0]), ("SFPMAD", [1, 2, 0, 0, 0])])
+        self.assertEqual(result[0].written, [0])
         with self.assertRaisesRegex(CompileError, "allocation failed"):
             Compiler().compile('''@sfpu(inputs={"a":0}, outputs={"out":0})
 def f(a):
@@ -2085,12 +1943,33 @@ def f(a):
         code = rust(Compiler().compile(production.read_text(), str(production)), isa)
         self.assertIn("pub fn sfpu_swiglu_body<const ", code)
         self.assertIn("tti!(SfpLoad {", rust(Compiler().compile(EXAMPLES), isa))
+        # Each kind of field and check: const generics and their assertions, offsets over templates and run-time
+        # parameters, a run-time immediate's two halves, scalar arithmetic.
+        code = rust(Compiler().compile(
+            "@sfpu(templates=('base',), offsets=('row',), addrmods=('step',), bits=('bits',))\ndef f(row, bits):\n"
+            "    x=sfpload(base*2+1,addrmod=step)\n    sfpstore(x,row+base)\n"
+            "    sfpstore(sfploadi(add32(bits,1)),sub32(row,1))"), isa).splitlines()
+        lead, line = "    const { assert!(", "SfpFormat::Fp32, addr_mod: "
+        self.assertEqual(code[code.index("#[inline(always)]") + 1:], [
+            "pub fn f<const BASE: u32, const STEP: u32>(row: u32, bits: u32) {",
+            lead + 'BASE < 1024, "Dst template parameter out of range") };',
+            lead + 'STEP < 4, "SFPU AddrMod out of range") };',
+            lead + '(1i64 + 2i64 * BASE as i64) >= 0 && (1i64 + 2i64 * BASE as i64) < 1024, '
+            '"Dst offset out of range") };',
+            "    tti!(SfpLoad { lreg: 0, format: " + line + "STEP, dst_addr: ((1i64 + 2i64 * (BASE as i64))) as u32 });"
+            " // line 3",
+            "    push(SfpStore { lreg: 0, format: " + line + "0, dst_addr: ((0i64 + 1i64 * (row as i64) + 1i64 * "
+            "(BASE as i64))) as u32 }); // line 4",
+            "    push(SfpLoadI { lreg: 0, format: ImmFormat::High16, imm: (((bits) + (1)) >> 16) }); // line 5",
+            "    push(pack_u16(((bits) + (1)), SfpLoadI { lreg: 0, format: ImmFormat::Low16, imm: 0 }.word() >> 16));"
+            " // line 5",
+            "    push(SfpStore { lreg: 0, format: " + line + "0, dst_addr: ((row) - (1)) }); // line 5",
+            "}"])
 
     def test_example_dataflow(self):
         # Small exact integers isolate allocation/emission from floating-point numerics.
-        blocks = Compiler().compile(EXAMPLES).split("static inline void ")[1:]
-        for block in blocks:
-            name = block.split("(")[0]
+        for fragment in Compiler().compile(EXAMPLES):
+            name = fragment.name
             dst = {i: i + 2 for i in range(16)}
             regs = {i: i + 3 for i in range(15)}
             regs[9], regs[10] = 0, 1
@@ -2107,8 +1986,7 @@ def f(a):
                 expected_regs.update({6: 9, 7: 10})
             elif name == "squares":
                 expected_regs.update({4: 7 + 2 * 2, 5: 8 + 4 * 4})
-            for op, operands in re.findall(r"TTI_(\w+)\(([^)]*)\)", block):
-                a = [int(x.strip().removesuffix("u")) for x in operands.split(",")]
+            for op, a in self.ops([fragment], nops=False):
                 if op == "SFPLOAD":
                     regs[a[0]] = dst[a[3]]
                 elif op == "SFPSTORE":
@@ -2127,19 +2005,17 @@ def f(a):
 
     def test_examples(self):
         result = Compiler().compile(EXAMPLES)
-        self.assertEqual(result.count("static inline void"), 5)
-        self.assertIn("TTI_SFPMAD(0u, 0u, 4u, 4u, 0u)", result)
+        self.assertEqual(len(result), 5)
+        self.assertIn(("SFPMAD", [0, 0, 4, 4, 0]), self.ops(result))
 
     def test_exact_emission(self):
         result = Compiler().compile('@sfpu()\ndef add():\n    sfpstore(sfpadd(sfpload(0), sfpload(2)), 4)')
-        instructions = [line.strip().split(" //")[0] for line in result.splitlines() if "TTI_" in line]
-        self.assertEqual(instructions, ["TTI_SFPLOAD(0u, 3u, 0u, 0u);", "TTI_SFPLOAD(1u, 3u, 0u, 2u);",
-                                        "TTI_SFPADD(10u, 0u, 1u, 0u, 0u);", "TTI_SFPSTORE(0u, 3u, 0u, 4u);"])
+        self.assertEqual(self.ops(result), [("SFPLOAD", [0, 3, 0, 0]), ("SFPLOAD", [1, 3, 0, 2]),
+                                            ("SFPADD", [10, 0, 1, 0, 0]), ("SFPSTORE", [0, 3, 0, 4])])
 
     def test_memory_addrmod(self):
         result = Compiler().compile('@sfpu()\ndef f():\n    x = sfpload(0, addrmod=1)\n    sfpstore(x, 2, addrmod=3)')
-        self.assertIn("TTI_SFPLOAD(0u, 3u, 1u, 0u)", result)
-        self.assertIn("TTI_SFPSTORE(0u, 3u, 3u, 2u)", result)
+        self.assertEqual(self.ops(result), [("SFPLOAD", [0, 3, 1, 0]), ("SFPSTORE", [0, 3, 3, 2])])
         for value in ("-1", "4", "True", "1.0", "x"):
             for statement in (f"x = sfpload(0, addrmod={value})", f"sfpstore(sfploadi(0x3f800000), 0, addrmod={value})"):
                 with self.assertRaises(CompileError):
@@ -2147,8 +2023,8 @@ def f(a):
 
     def test_template_addrmod(self):
         code = Compiler().compile("@sfpu(addrmods=('step',))\ndef f():\n    sfpstore(ZERO,0,addrmod=step)")
-        self.assertIn("template<uint32_t step>", code)
-        self.assertIn('static_assert(step < 4u, "SFPU AddrMod out of range")', code)
+        self.assertEqual(code[0].consts, ("step",))
+        self.assertEqual(code[0].checks, [("step", 4, "SFPU AddrMod out of range")])
         for body in ("step=sfpload(0)", "x=sfpload(step)", "x=sfpmul(step,sfploadi(0x3f800000))",
                      "setrwc(dst=step)", "sfpstore(ZERO,0,addrmod=step+1)"):
             with self.subTest(body=body), self.assertRaises(CompileError):
@@ -2161,8 +2037,8 @@ def f(a):
 
     def test_constants_keywords(self):
         result = Compiler().compile('@sfpu(inputs={"k": 11})\ndef f(k):\n    sfpstore(offset=0, value=sfpmul(b=k, a=sfpload(fmt="bf16", offset=2)))')
-        self.assertIn("TTI_SFPLOAD(0u, 2u, 0u, 2u)", result)
-        self.assertIn("TTI_SFPMUL(0u, 11u, 9u, 0u, 0u)", result)
+        self.assertIn(("SFPLOAD", [0, 2, 0, 2]), self.ops(result))
+        self.assertIn(("SFPMUL", [0, 11, 9, 0, 0]), self.ops(result))
 
     def test_rejections(self):
         sources = ["import os", '@sfpu()\ndef f():\n    x = sfptransp()',
@@ -2188,7 +2064,7 @@ def f(a):
         self.assertFalse([r for r in records.values() if 'opaque' in r])
         self.assertIn('lreg: in [4, 5, 6, 9]; out [4, 5]; clobbered [0, 1, 2]', records['sfpu_squares_tail_body'])
         self.assertIn('dst: setrwc dst=0, st fp32 0 am0\n  rwc: Dst=0, AddrMod 0', records['sfpu_squares_reduce_body'])
-        self.assertIn('ld fp32 (uint32_t((uint32_t(maximum_row) + uint32_t(score_off))) - uint32_t(row)) am0',
+        self.assertIn('ld fp32 ((maximum_row + score_off) - row) am0',
                       records['sfpu_attention_exp_pair<score_off, addrmod>'])
         self.assertIn('issue: 10, replay body', records['sfpu_scale_weight_body'])
         compiler = Compiler()
@@ -2200,21 +2076,19 @@ def f(a):
         fn = ast.parse('def f(): pass').body[0]
 
         def record(body, inputs={}, preserve=()):
-            lines = ['static inline void f(void) {', *('    ' + s for s in body), '}']
-            return compiler.effects(fn, lines, inputs, {}, preserve, {}, False)
-        region = ['TTI_SFPENCC(3u, 0u, 0u, 10u);', 'TTI_SFPSETCC(0u, 1u, 0u, 0u);', 'TTI_SFPMUL(0u, 0u, 9u, 2u, 0u);']
-        record([*region, 'TTI_SFPSTORE(2u, 3u, 0u, 0u);', 'TTI_SFPENCC(0u, 0u, 0u, 10u);'], {'x': 0, 't': 1})
-        self.assertIn('rwc: none', record(['TTI_SFPLOADI(3u, 8u, 1u);', 'tensix_instruction(pack_u16(x, '
-                                           'TT_OP_SFPLOADI(3u, 10u, 0u) >> 16));', 'TTI_SFPNOP;']))
+            return compiler.effects(fn, [Instr(*i) for i in body], inputs, {}, preserve, {}, False)
+        region = [('SFPENCC', [3, 0, 0, 10]), ('SFPSETCC', [0, 1, 0, 0]), ('SFPMUL', [0, 0, 9, 2, 0])]
+        record([*region, ('SFPSTORE', [2, 3, 0, 0]), ('SFPENCC', [0, 0, 0, 10])], {'x': 0, 't': 1})
+        self.assertIn('rwc: none', record([('SFPLOADI', [3, 8, 1]), ('SFPLOADI', [3, 10, 'x'], True), ('SFPNOP', [])]))
         for body, inputs, preserve in (
-                ([*region, 'TTI_SFPENCC(0u, 0u, 0u, 10u);', 'TTI_SFPSTORE(2u, 3u, 0u, 0u);'], {'x': 0, 't': 1}, ()),
-                (['TTI_SFPLOADI(3u, 8u, 1u);', 'TTI_SFPSTORE(3u, 3u, 0u, 0u);'], {}, ()),
-                (['TTI_SFPTRANSP(0u, 0u, 0u, 0u);', 'TTI_SFPSTORE(0u, 3u, 0u, 0u);'], {'a': 0, 'b': 1}, ()),
-                (['TTI_SFPMOV(0u, 0u, 1u, 0u);'], {'x': 0}, (1,))):
+                ([*region, ('SFPENCC', [0, 0, 0, 10]), ('SFPSTORE', [2, 3, 0, 0])], {'x': 0, 't': 1}, ()),
+                ([('SFPLOADI', [3, 8, 1]), ('SFPSTORE', [3, 3, 0, 0])], {}, ()),
+                ([('SFPTRANSP', [0, 0, 0, 0]), ('SFPSTORE', [0, 3, 0, 0])], {'a': 0, 'b': 1}, ()),
+                ([('SFPMOV', [0, 0, 1, 0])], {'x': 0}, (1,))):
             with self.subTest(body=body), self.assertRaisesRegex(CompileError, 'effect check'):
                 record(body, inputs, preserve)
-        for body in (['TTI_SFPLOADMACRO(0u, 0u, 0u, 0u);'], ['TTI_SFPMAD(0u, 0u, 9u, 2u, 8u);'],
-                     ['TTI_SFPENCC(3u, 0u, 0u, 10u);'], ['TTI_SFPLOAD(0u, 0u, 0u, 0u);'], ['ckernel::wait();']):
+        for body in ([('SFPLOADMACRO', [0, 0, 0, 0])], [('SFPMAD', [0, 0, 9, 2, 8])], [('SFPENCC', [3, 0, 0, 10])],
+                     [('SFPLOAD', [0, 0, 0, 0])]):
             with self.subTest(body=body):
                 self.assertIn('opaque', record(body))
 
@@ -2241,8 +2115,8 @@ def main():
     if args.input is None or args.isa is None:
         parser.error("input .sfpu file and isa.rs required")
     try:
-        code = Compiler().compile(args.input.read_text(), str(args.input))
-        result = rust(code, Isa(args.isa.read_text()))
+        fragments = Compiler().compile(args.input.read_text(), str(args.input))
+        result = rust(fragments, Isa(args.isa.read_text()))
         if args.output:
             args.output.write_text(result)
         else:

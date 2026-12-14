@@ -2,7 +2,7 @@
 
 `tt-lab` runs OpenAI's gpt-oss-20b and gpt-oss-120b on Tenstorrent Blackhole chips, with no
 framework or compute library between the model and the hardware. One program holds the whole stack:
-a C++ host runtime, persistent BRISC firmware in Rust on every Tensix tile (its SFPU code from a
+a host runtime in Rust, persistent BRISC firmware in Rust on every Tensix tile (its SFPU code from a
 small kernel compiler at build time), a bit-exact host model of the device's arithmetic (the device
 proxy), and a CPU reference. It is meant to stay small enough to read in a sitting: with the public
 ttsim source beside it, the whole path from a prompt to the chip's registers is source you can read
@@ -15,27 +15,41 @@ line by line.
 
 Attention, the expert matvecs, norms and activations all run on the Tensix tiles; four-chip runs
 exchange activations over PCIe peer-to-peer, not through the host. The host tokenizes, samples, and
-serves. Scope: Linux on x86-64, the gpt-oss checkpoints, one sequence at a time. This is an
+serves. Scope: Linux (x86-64 first), the gpt-oss checkpoints, one sequence at a time. This is an
 inference and hardware experimentation project, not a production serving framework.
 
 ## Build
 
-Prerequisites: Python 3.12 or later (for the build only), GCC with GNU++20, and Rust 1.100.1's
-`rustc` and `rust-src` components, which every build needs because the firmware is embedded in the
-executable. Unpack Rust's official tarballs into `~/rust-1.100.1` (no installer, nothing written
-outside that directory):
+Prerequisites: Python 3.12 or later (for the build only), a C compiler driver as `cc` (rustc links
+through it), and four components of Rust 1.100.1: `rustc`, `rust-std` (the host's prebuilt
+standard library), `rust-src` (the firmware, embedded in the executable, builds Rust's base
+libraries from it) and `rustfmt` (`:test` checks the formatting). Unpack Rust's official tarballs
+into `~/rust-1.100.1` (no installer, nothing written outside that directory):
 
 ```sh
 cd ~
 curl -fLO https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz
 curl -fLO https://static.rust-lang.org/dist/2026-11-27/rust-src-1.100.1.tar.xz
+curl -fLO https://static.rust-lang.org/dist/2026-11-27/rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+curl -fLO https://static.rust-lang.org/dist/2026-11-27/rustfmt-1.100.1-x86_64-unknown-linux-gnu.tar.xz
 echo "e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e  rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz" | sha256sum -c
 echo "7fa2b6310c255785f6567c5745b38a7c75070703f777d0c8c53a867019b31128  rust-src-1.100.1.tar.xz" | sha256sum -c
+echo "27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1  rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz" | sha256sum -c
+echo "26c96dbf9253c9be9c340233d91ca9e385095335fd8a97a2698373e188620461  rustfmt-1.100.1-x86_64-unknown-linux-gnu.tar.xz" | sha256sum -c
+
 mkdir ~/rust-1.100.1
 tar -C ~/rust-1.100.1 --strip-components=2 -xf rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz rustc-1.100.1-x86_64-unknown-linux-gnu/rustc
 tar -C ~/rust-1.100.1 --strip-components=2 -xf rust-src-1.100.1.tar.xz rust-src-1.100.1/rust-src
-rm rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz rust-src-1.100.1.tar.xz
+tar -C ~/rust-1.100.1 --strip-components=2 -xf rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz rust-std-1.100.1-x86_64-unknown-linux-gnu/rust-std-x86_64-unknown-linux-gnu
+tar -C ~/rust-1.100.1 --strip-components=2 -xf rustfmt-1.100.1-x86_64-unknown-linux-gnu.tar.xz rustfmt-1.100.1-x86_64-unknown-linux-gnu/rustfmt-preview
+
+rm rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz rust-src-1.100.1.tar.xz rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz \
+    rustfmt-1.100.1-x86_64-unknown-linux-gnu.tar.xz
 ```
+
+These are the x86-64 tarballs, and x86-64 is the only host tt-lab is built and tested on. The
+build also knows the aarch64 and riscv64 host triples (the same four components, from those hosts'
+tarballs), but tt-lab hasn't been built or run natively on either.
 
 Then, from the tt-lab directory:
 
@@ -43,9 +57,10 @@ Then, from the tt-lab directory:
 ./make.py :build
 ```
 
-The binary is `_out/tt-lab`. The default build targets x86-64-v3 (AVX2); on a host with AVX-512,
+The binary is `_out/tt-lab`; Rust is expected at `~/rust-1.100.1` (`--env RUST_PATH=DIR`
+overrides it). The default build targets x86-64-v3 (AVX2). On a host with AVX-512,
 `./make.py --env X86_64_V4=1 :build` loads the weights and runs the device proxy faster, with
-identical results. Rust is expected at `~/rust-1.100.1` (`--env RUST_PATH=DIR` overrides it).
+identical results.
 
 ## Get the weights
 
@@ -150,7 +165,8 @@ _out/tt-lab run --hf ~/models/gpt-oss-120b-hf --device --chips 4 -p "Hi" -n 5 --
 ```
 
 `--sim PATH` runs the same firmware on [ttsim](https://github.com/tenstorrent/ttsim) instead of
-silicon: `libttsim.so` from its `release_bh` build for one chip, `release_bh_x4` for four.
+silicon: `libttsim.so` from its `release_bh` build for one chip, `release_bh_x4` for four. This
+tree is tested with ttsim v1.18.0.
 
 ```sh
 _out/tt-lab run --hf ~/models/gpt-oss-20b-hf --sim ~/ttsim/src/_out/release_bh/libttsim.so \
@@ -160,6 +176,9 @@ _out/tt-lab run --hf ~/models/gpt-oss-20b-hf --sim ~/ttsim/src/_out/release_bh/l
 Options for this work:
 
 - `--debug-layers N` (with `--check`): run only the first N layers, for quick iteration.
+- `-n 0` (with `--check` on `--sim` or `--device`): no output norm, LM head or logits, so a run of a
+  few layers on a slow simulator spends nothing past them; each command's KV cache rows and its last
+  token's residual after the last layer are checked instead. Use `-n 1` to check the LM head too.
 - `--device-proxy`: generate with the proxy on the host; with `--check`, compare the proxy with
   the CPU reference over the prompt and print the divergence.
 - `--profile`: per-stage device cycles and host timings, with `--sim` or `--device`; needs a
@@ -179,15 +198,15 @@ _out/tt-lab run --hf ~/models/gpt-oss-MODEL-hf --device --chips N -p PROMPT -n 1
 
 | Model | Chips | Prefill, 1K | 8K | 32K | 128K |
 |---|---:|---:|---:|---:|---:|
-| gpt-oss-20b | 1 | 1,387 | 1,291 | 998 | 522 |
-| gpt-oss-20b | 4 | 3,015 | 2,901 | 2,455 | 1,565 |
-| gpt-oss-120b | 4 | 1,778 | 1,813 | 1,558 | 1,013 |
+| gpt-oss-20b | 1 | 1,822 | 1,662 | 1,207 | 574 |
+| gpt-oss-20b | 4 | 3,138 | 3,019 | 2,538 | 1,599 |
+| gpt-oss-120b | 4 | 1,845 | 1,887 | 1,612 | 1,036 |
 
 | Model | Chips | Decode, short | at 1K | at 8K | at 32K | at 128K |
 |---|---:|---:|---:|---:|---:|---:|
-| gpt-oss-20b | 1 | 95.6 | 93.8 | 83.5 | 61.0 | 29.2 |
-| gpt-oss-20b | 4 | 298.2 | 290.9 | 277.5 | 241.3 | 156.6 |
-| gpt-oss-120b | 4 | 210.6 | 205.7 | 195.5 | 168.7 | 107.6 |
+| gpt-oss-20b | 1 | 95.6 | 93.7 | 83.5 | 61.0 | 29.1 |
+| gpt-oss-20b | 4 | 298.4 | 290.9 | 277.2 | 241.4 | 156.5 |
+| gpt-oss-120b | 4 | 210.6 | 205.8 | 195.6 | 168.7 | 107.6 |
 
 Each 1K and 8K figure is what `run` prints, the median of three runs that agree within 0.2%: wall
 clock with the host's work included, one sequence, greedy. The prompts are real text: 1,013 tokens
@@ -197,10 +216,10 @@ for 120b). Loading the weights, not counted above, takes about 11 s for 20b and 
 
 The 32K and 128K prompts (32,640 and 130,900 tokens: the C++ source repeated) don't fit on a
 command line, so those figures come from `serve --context 131072`, one sequence each: prefill timed
-as `run` times it, decode without the host's argmax (at 8K the two agree within 0.6%).
-The four-chip 128K figures are from a cool start (every chip at or below 55 C). This system's
-chips can throttle as they warm (the hottest dropping from about 850 to 735 mV), which lowers
-long runs' figures, decode most.
+as `run` times it, decode without the host's argmax (at 8K the two agree within 0.6%). The
+four-chip 128K figures are from a cool start (every chip at or below 55 C). This system's chips
+can throttle as they warm (the hottest dropping from about 850 to 735 mV), which lowers long runs'
+figures, decode most.
 
 ## Numerics
 
@@ -210,7 +229,7 @@ every matvec with FP32 accumulation; BF16 weights as published at two fidelity p
 BFP8 (which holds MXFP4 exactly) at one; a BF16 KV cache, Q.K^T with exact products and an FP32
 online softmax; BF16 RMSNorm outputs, FP32 residual and logits.
 
-Measured teacher-forced against the CPU path (`GptOssModel`: the checkpoint's values, FP32
+Measured teacher-forced against the CPU path (`src/host/model.rs`: the checkpoint's values, FP32
 arithmetic) on 16 chat prompts, each followed by a fixed greedy continuation of 384 tokens (the
 first 192 for 120b): KL(CPU || device) of the next-token distribution in nats, how often the top
 token and the top five agree, and the share of layers that pick the same four experts; means over
@@ -233,9 +252,9 @@ every raw memory and register access in one trusted file, `hw.rs`. Compile-time 
 the L1 layout (no two buffers one stage uses overlap, none lies in the image or the control block
 the host writes), and the linker refuses an image that outgrows its space. `tools/fwcheck` replays
 the firmware's own Rust on every tile of each mapping with the host, and shows its cross-tile
-protocol (barriers, gathers, the exchange between chips, the helper tiles' tasks) free of deadlocks,
-races and stale reads across every interleaving, not just the one a test run happens to see. So the
-firmware can change quickly, by people or agents, and stay checkable. See
+protocol (barriers, gathers, the exchange between chips, the helper tiles' tasks) free of
+deadlocks, races and stale reads across every interleaving, not just the one a test run happens to
+see. So the firmware can change quickly, by people or agents, and stay checkable. See
 [docs/tools.md](docs/tools.md).
 
 ## Tests
@@ -244,10 +263,11 @@ firmware can change quickly, by people or agents, and stay checkable. See
 ./make.py :test
 ```
 
-needs no model or hardware: arithmetic and weight conversion, the SFPU compiler, the router
-networks and the cross-tile communication model. `./make.py :test-model` adds tokenizer checks
-against the 20b checkpoint's `tokenizer.json` (`--env GPT_OSS_TEST_CHECKPOINT=DIR` if it isn't in
-`~/models/gpt-oss-20b-hf`).
+needs no model or hardware: the host's Rust tests (arithmetic, weight conversion, sampling, JSON,
+Harmony), the SFPU compiler, the router networks, and fwcheck on the firmware's cross-tile
+protocols. `./make.py :test-model` adds the tokenizer and Harmony checks and serve's HTTP handling
+(on the fake engine), against the 20b checkpoint's `config.json` and `tokenizer.json`
+(`--env GPT_OSS_TEST_CHECKPOINT=DIR` if they aren't in `~/models/gpt-oss-20b-hf`).
 
 ## Security
 

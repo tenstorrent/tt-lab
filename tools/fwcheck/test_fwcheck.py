@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""fwcheck.py's self-test: a latent race, planted protocol bugs, refusals (stdlib unittest).
+"""fwcheck's self-test: a latent race, planted protocol bugs, refusals (stdlib unittest).
 
-Usage: python3 test_fwcheck.py SRC GEN [unittest args]
-Each case edits the firmware's source in memory (the files on disk are never written) and checks that the replay
-fails with the expected message.
+Usage: python3 test_fwcheck.py SRC GEN HOST [unittest args]
+HOST: the host's crate (src/host). Each case edits the firmware's or the host's source in memory (the files on
+disk are never written) and checks that the replay fails with the expected message.
 """
 
 import os
@@ -14,21 +14,33 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import fwcheck  # noqa: E402
+import host_model  # noqa: E402
 from rs_compile import Refusal  # noqa: E402
 
-SRC = GEN = None
-DECODE = fwcheck.WORKLOADS['decode with helpers']
-PREFILL = fwcheck.WORKLOADS['prefill then decode'][:2]
-HOT = fwcheck.WORKLOADS['prefill across the wrap, one hot set of experts']
+SRC = GEN = HOST = None
+DECODE = host_model.WORKLOADS['decode with helpers']
+PREFILL = host_model.WORKLOADS['prefill then decode'][:2]
+HOT = host_model.WORKLOADS['prefill across the wrap, one hot set of experts']
+# mesh.rs's barrier wait: one arrival slot per peer, each with its own running target.
+WAIT_ARRIVALS = '''    let me = peer_index();
+    for peer in first..first + count {
+        if peer != me {
+            let at = TT_L1_ALLGATHER_TARGET_ADDR + peer * 4;
+            let target = rd32(at).wrapping_add(1);
+            wr32(at, target);
+            wait_reached(TT_L1_ALLGATHER_ARRIVE_ADDR + peer * 4, target);
+        }
+    }
+}'''
 
 
 def edited(edits):
-    """A source reader applying (file, old, new) edits; each must apply exactly once."""
+    """A source reader applying (file, old, new) edits; each must apply exactly once. A file is the firmware's if
+    SRC has it (lib.rs is), else the host's."""
     def mutate(path, text):
-        name = path.rsplit('/', 1)[-1]
         for file, old, new in edits:
-            if file == name:
+            if os.path.normpath(path) == os.path.normpath(os.path.join(SRC if os.path.exists(os.path.join(SRC, file))
+                                                                       else HOST, file)):
                 if text.count(old) != 1:
                     raise AssertionError(f'{file}: {old!r} occurs {text.count(old)} times')
                 text = text.replace(old, new)
@@ -36,9 +48,9 @@ def edited(edits):
     return mutate
 
 
-def replay(edits, image='20b_1chip', helpers=1, commands=DECODE, routing='spread'):
-    fw = fwcheck.Firmware(SRC, GEN, image, mutate=edited(edits))
-    return fw.scenario(image, helpers, commands, routing).errors
+def replay(edits, image='20b_1chip', helpers=1, commands=DECODE, routing='spread', wrap=0):
+    fw = host_model.Firmware(SRC, GEN, HOST, image, mutate=edited(edits))
+    return fw.scenario(image, helpers, commands, routing, wrap=wrap).errors
 
 
 class Tests(unittest.TestCase):
@@ -47,7 +59,7 @@ class Tests(unittest.TestCase):
 
     def refused(self, edits, pattern, image='20b_1chip'):
         with self.assertRaises(Refusal) as cm:
-            fwcheck.Firmware(SRC, GEN, image, mutate=edited(edits))
+            host_model.Firmware(SRC, GEN, HOST, image, mutate=edited(edits))
         self.assertRegex(str(cm.exception), pattern)
 
     # A latent race found while the firmware moved to Rust: the shard's end-of-MoE wait read a sequence array the task send no
@@ -70,6 +82,13 @@ pub fn prefill_helper_last(helper: u32) -> u32 {
         peer_writes_wait();''', '''        group_send(base, offset, bytes, first, count);''')])
         self.fails(errors, r'race on .*mesh::group_send')
 
+    def test_read_in_flight_at_command_end(self):
+        # The RoPE tables read under an ID nothing in decode waits on: still in flight when the command ends.
+        errors = replay([('gpt_oss.rs', '''        id::BLOCKING,
+        rope.coord,''', '''        id::BIAS,
+        rope.coord,''')])
+        self.fails(errors, r'gpt_oss::token>mesh::noc::read_async .*: a NoC read under transaction ID 5 still in flight')
+
     def test_decode_helper_not_awaited(self):
         errors = replay([('attention.rs', '        wait_equal(TT_L1_HELPER_DONE_ADDR, sequence);\n', '')],
                         image='20b_4chips')
@@ -81,31 +100,31 @@ pub fn prefill_helper_last(helper: u32) -> u32 {
         self.fails(errors, r'race on L1_PREFILL_TASK|race on ')
 
     def test_chain_without_consumed_wait(self):
-        errors = replay([('groups.rs', 'wait_reached(TT_L1_CHAIN_CONSUMED_ADDR, sent.wrapping_sub(2));', '')],
+        errors = replay([('matvec.rs', 'wait_reached(TT_L1_CHAIN_CONSUMED_ADDR, sent.wrapping_sub(2));', '')],
                         helpers=7, commands=HOT, routing='hot')
         self.fails(errors, r'race on BFP8_STAGE')
 
     def test_chain_signal_before_ack(self):
-        errors = replay([('groups.rs', '''fn chain_signal(coord: u32, addr: u32, src: u32, value: u32) {
-    noc::wait_id(id::BLOCKING, 0);''', '''fn chain_signal(coord: u32, addr: u32, src: u32, value: u32) {''')],
+        errors = replay([('matvec.rs', '''        if next && CHAIN_NOC1 {
+            noc::wait_noc1();''', '''        if next && CHAIN_NOC1 {''')],
                         helpers=7, commands=HOT, routing='hot')
         self.fails(errors, r'race on')
 
     def test_skipped_barrier(self):
-        errors = replay([('entry.rs', '''        fence();
-        mesh::barrier();''', '''        fence();
-        if mesh::peer_index() != 5 {
-            mesh::barrier();
-        }''')])
+        errors = replay([('lib.rs', '''            fence();
+            mesh::barrier();''', '''            fence();
+            if mesh::peer_index() != 5 {
+                mesh::barrier();
+            }''')])
         self.fails(errors, r'waits forever|deadlock')
 
     def test_late_go_clear(self):
         # GO cleared after the barrier: the host's next GO can come first (an exact wait's word overwritten).
-        errors = replay([('entry.rs', '''        wr32(TT_L1_GO_ADDR, 0);
-        fence();
-        mesh::barrier();''', '''        fence();
-        mesh::barrier();
-        wr32(TT_L1_GO_ADDR, 0);''')], commands=PREFILL)
+        errors = replay([('lib.rs', '''            wr32(TT_L1_GO_ADDR, 0);
+            fence();
+            mesh::barrier();''', '''            fence();
+            mesh::barrier();
+            wr32(TT_L1_GO_ADDR, 0);''')], commands=PREFILL)
         self.fails(errors, r'race on L1_GO|waits forever')
 
     def test_exchange_without_credit(self):
@@ -120,8 +139,8 @@ pub fn prefill_helper_last(helper: u32) -> u32 {
         self.fails(errors, r'race on kv')
 
     def test_partner_done_before_ack(self):
-        errors = replay([('passes.rs', '''fn partner_done(worker: u32) {
-    noc::wait_id(id::BLOCKING, 0);''', '''fn partner_done(worker: u32) {''')], helpers=3, commands=HOT, routing='hot')
+        errors = replay([('prefill.rs', '''fn partner_done(worker: u32) {
+        noc::wait_id(id::BLOCKING, 0);''', '''fn partner_done(worker: u32) {''')], helpers=3, commands=HOT, routing='hot')
         self.fails(errors, r'race on')
 
     # Reads ahead: prefill's dense matvecs read their first strips into staging buffers still in use.
@@ -151,8 +170,27 @@ pub fn prefill_helper_last(helper: u32) -> u32 {
         errors = replay([('mesh.rs', 'let target = rd32(at).wrapping_add(1);', 'let target = rd32(at).wrapping_add(2);')])
         self.fails(errors, r'waits forever|deadlock')
 
+    def test_chain_slot_from_count(self):
+        # The slot taken from the count instead of carried: right from zero, wrong once the count wraps (2^32 isn't a
+        # multiple of 3), as the Ring's offline proof found in the C firmware.
+        edit = [('matvec.rs', '                let dst = stage_base + down_slot * bytes;',
+                 '                let dst = stage_base + (sent % 3) * bytes;')]
+        self.assertEqual(replay(edit, helpers=7, commands=HOT, routing='hot'), [])
+        self.fails(replay(edit, helpers=7, commands=HOT, routing='hot', wrap=host_model.WRAP), r'race on BFP8_STAGE')
+
+    def test_plain_add_across_the_wrap(self):
+        # A count's plain `+`: a debug build panics where it passes 2^32 (the replay's wrap scenario gets it there).
+        errors = replay([('matvec.rs', 'let strip = first_up.wrapping_add(block);', 'let strip = first_up + block;')],
+                        helpers=7, commands=HOT, routing='hot', wrap=host_model.WRAP)
+        self.fails(errors, r'matvec\.rs:\d+: arithmetic overflow: 4294967296 is no u32')
+
+    def test_view_past_its_buffer(self):
+        errors = replay([('gpt_oss.rs', 'sum_of_squares(t, l1.input.at(first, elements), &mut l1.partials)',
+                          'sum_of_squares(t, l1.input.at(first, elements + 16), &mut l1.partials)')])
+        self.fails(errors, r'gpt_oss\.rs:\d+: values \d+\.\.\d+ of a buffer of 2880')
+
     def test_chain_count_off_by_one(self):
-        errors = replay([('groups.rs', 'TT_L1_CHAIN_ARRIVED_SRC_ADDR, sent.wrapping_add(1));',
+        errors = replay([('matvec.rs', 'TT_L1_CHAIN_ARRIVED_SRC_ADDR, sent.wrapping_add(1));',
                           'TT_L1_CHAIN_ARRIVED_SRC_ADDR, sent.wrapping_add(2));')],
                         helpers=7, commands=HOT, routing='hot')
         self.fails(errors, r'counts up by one|race on BFP8_STAGE|waits forever')
@@ -164,9 +202,9 @@ pub fn prefill_helper_last(helper: u32) -> u32 {
         self.fails(errors, r'waits forever|deadlock|race on')
 
     def test_noc_write_source_and_destination_swapped(self):
-        errors = replay([('noc.rs', '''    WRITE.wr(TARG_ADDR_LO, src_addr);
-    WRITE.wr(RET_ADDR_LO, dst_addr);''', '''    WRITE.wr(TARG_ADDR_LO, dst_addr);
-    WRITE.wr(RET_ADDR_LO, src_addr);''')])
+        errors = replay([('mesh.rs', '''        WRITE.wr(TARG_ADDR_LO, src_addr);
+        WRITE.wr(RET_ADDR_LO, dst_addr);''', '''        WRITE.wr(TARG_ADDR_LO, dst_addr);
+        WRITE.wr(RET_ADDR_LO, src_addr);''')])
         self.assertTrue(errors)
 
     # Missing fences.
@@ -176,8 +214,8 @@ pub fn prefill_helper_last(helper: u32) -> u32 {
         self.fails(errors, r'without a drain')
 
     def test_norm_scalar_without_fence_l1(self):
-        errors = replay([('norm.rs', '''        l1.scalars.set(local, sum);
-        fence_l1();''', '''        l1.scalars.set(local, sum);''')])
+        errors = replay([('gpt_oss.rs', '''            l1.scalars.set(local, sum);
+            fence_l1();''', '''            l1.scalars.set(local, sum);''')])
         self.fails(errors, r'without a drain')
 
     def test_exchange_finish_without_read_back(self):
@@ -218,12 +256,13 @@ fn is_courier() -> bool {''')], r'mesh\.rs:\d+: trait')
 
     def test_refuses_data_dependent_branch(self):
         # A branch on a value the Tensix produced (the norm's sum) is refused at run time, at its statement.
-        errors = replay([('norm.rs', '''    let mut sum = sum_of_squares(t, l1.input.at(first, elements), &mut l1.partials);''',
-                          '''    let mut sum = sum_of_squares(t, l1.input.at(first, elements), &mut l1.partials);
-    if sum > 1.0 {
-        noc::wait_id(id::SECOND, 0);
-    }''')])
-        self.fails(errors, r'norm\.rs:\d+: a branch on data')
+        errors = replay([('gpt_oss.rs', '''        if !whole {
+            l1.scalars.set(local, sum);''', '''        if sum > 1.0 {
+            noc::wait_id(id::SECOND, 0);
+        }
+        if !whole {
+            l1.scalars.set(local, sum);''')])
+        self.fails(errors, r'gpt_oss\.rs:\d+: a branch on data')
 
     def test_refuses_branch_on_wall_clock(self):
         # The wall clock is timing: a branch on it (here, a gather's wait skipped once the clock has run on) is
@@ -237,15 +276,15 @@ fn is_courier() -> bool {''')], r'mesh\.rs:\d+: trait')
 
     # Transaction counts: only a loop until the count is zero waits for an ID's transactions.
     def test_wait_id_leaving_one_in_flight(self):
-        errors = replay([('noc.rs', '''    while reg_rd(noc, COUNTER_BASE + (MST_REQS_OUTSTANDING_ID0 + id) * 4) & 0xFF != 0 {}''',
-                          '''    while reg_rd(noc, COUNTER_BASE + (MST_REQS_OUTSTANDING_ID0 + id) * 4) & 0xFF > 1 {}''')])
-        self.fails(errors, r'noc\.rs:\d+: a wait on transaction ID 0 .* can end with one in flight')
+        errors = replay([('mesh.rs', '''        while reg_rd(noc, COUNTER_BASE + (MST_REQS_OUTSTANDING_ID0 + id) * 4) & 0xFF != 0 {}''',
+                          '''        while reg_rd(noc, COUNTER_BASE + (MST_REQS_OUTSTANDING_ID0 + id) * 4) & 0xFF > 1 {}''')])
+        self.fails(errors, r'mesh\.rs:\d+: a wait on transaction ID 0 .* can end with one in flight')
 
     def test_count_read_is_not_a_wait(self):
         errors = replay([('mesh.rs', '''    WRITE.wait_accepted();
     noc::wait_id(id::BLOCKING, 0);''', '''    WRITE.wait_accepted();
     let _ = noc::reg_rd(0, noc::COUNTER_BASE + (noc::MST_REQS_OUTSTANDING_ID0 + id::BLOCKING) * 4);''')])
-        self.fails(errors, r'noc\.rs:\d+: a read of transaction ID 0\'s count outside a wait loop')
+        self.fails(errors, r'mesh\.rs:\d+: a read of transaction ID 0\'s count outside a wait loop')
 
     # tensix.rs is Tensix words to the replay: a function there that reaches the NoC or BRISC's memory through a call
     # the checker has no primitive for is refused, not skipped.
@@ -253,13 +292,13 @@ fn is_courier() -> bool {''')], r'mesh\.rs:\d+: trait')
         self.refused([('tensix.rs', '''/// Tensix work in flight: holds its job and every buffer it reads or writes until waited.''',
                        '''/// A queued write to a peer.
 pub fn send(coord: u32, addr: u32, src: u32, size: u32) {
-    crate::noc::write_async(coord, addr, src, size, true);
+    crate::mesh::noc::write_async(coord, addr, src, size, true);
 }
 
 /// Tensix work in flight: holds its job and every buffer it reads or writes until waited.'''),
                       ('mesh.rs', '''        noc::write_async(coord, addr, src, size, true);''',
                        '''        crate::tensix::send(coord, addr, src, size);''')],
-                     r'tensix\.rs:\d+: crate::tensix::send calls noc::write_async')
+                     r'tensix\.rs:\d+: crate::tensix::send calls mesh::noc::write_async')
 
     def test_refuses_l1_store_in_tensix_rs(self):
         self.refused([('tensix.rs', '''/// Tensix work in flight: holds its job and every buffer it reads or writes until waited.''',
@@ -269,8 +308,8 @@ pub fn mark(addr: u32, value: u32) {
 }
 
 /// Tensix work in flight: holds its job and every buffer it reads or writes until waited.'''),
-                      ('norm.rs', '''        l1.scalars.set(local, sum);
-        fence_l1();''', '''        crate::tensix::mark(l1.scalars.addr() + local * 4, sum.to_bits());''')],
+                      ('gpt_oss.rs', '''            l1.scalars.set(local, sum);
+            fence_l1();''', '''            crate::tensix::mark(l1.scalars.addr() + local * 4, sum.to_bits());''')],
                      r'tensix\.rs:\d+: crate::tensix::mark calls')
 
     def test_refuses_wait_in_tensix_drop(self):
@@ -296,25 +335,25 @@ pub fn mark(addr: u32, value: u32) {
 
     # The typed Tensix jobs' footprints: an unpack reads its view and a pack writes its view until the work is waited.
     def test_norm_weight_unwaited_before_unpack(self):
-        errors = replay([('norm.rs', '''    noc::wait_id(id::SECOND, 0);
-    let out = l1.output.at_mut(first, elements);''', '''    let out = l1.output.at_mut(first, elements);''')])
+        errors = replay([('gpt_oss.rs', '''        noc::wait_id(id::SECOND, 0);
+        let out = l1.output.at_mut(first, elements);''', '''        let out = l1.output.at_mut(first, elements);''')])
         self.fails(errors, r'race on .*norm::rms_norm.*noc::read_async.*norm::scale_to_bf16|race on .*scale_to_bf16.*read_async')
 
     def test_norm_output_read_under_pack(self):
         # BRISC loads the norm's output (by its address: the types can't see that) while the pack is queued.
-        errors = replay([('norm.rs', '''    s.pack_vector(scaled, out).wait();''',
-                          '''    let packed = s.pack_vector(scaled, out);
-    let _ = crate::hw::rd32(TT_MVMUL_B_L1_ADDR);
-    packed.wait();''')])
+        errors = replay([('gpt_oss.rs', '''        s.pack_vector(scaled, out).wait();''',
+                          '''        let packed = s.pack_vector(scaled, out);
+        let _ = crate::hw::rd32(TT_MVMUL_B_L1_ADDR);
+        packed.wait();''')])
         self.fails(errors, r'race on MVMUL_B_L1 of shard (\d+): shard \1 [^ ]*scale_to_bf16 .* and shard \1 [^ ]*scale_to_bf16 ')
 
     def test_norm_output_read_after_unpack_wait(self):
         # A wait for unpacker 0 says nothing about the packer: the output is still being written.
-        errors = replay([('norm.rs', '''    s.pack_vector(scaled, out).wait();''',
-                          '''    let packed = s.pack_vector(scaled, out);
-    crate::tensix::wait(crate::tensix::WAIT_UNPACK0);
-    let _ = crate::hw::rd32(TT_MVMUL_B_L1_ADDR);
-    packed.wait();''')])
+        errors = replay([('gpt_oss.rs', '''        s.pack_vector(scaled, out).wait();''',
+                          '''        let packed = s.pack_vector(scaled, out);
+        crate::tensix::wait(crate::tensix::WAIT_UNPACK0);
+        let _ = crate::hw::rd32(TT_MVMUL_B_L1_ADDR);
+        packed.wait();''')])
         self.fails(errors, r'race on MVMUL_B_L1 of shard (\d+): shard \1 [^ ]*scale_to_bf16 .* and shard \1 [^ ]*scale_to_bf16 ')
 
     def test_residual_read_under_add(self):
@@ -328,11 +367,11 @@ pub fn mark(addr: u32, value: u32) {
         # A chained wait (`job.add_onto(..).wait()`) runs the work it waits for: the pack onto the residual races a
         # NoC read into it that is still in flight.
         errors = replay([('moe.rs', '''    add_f32_range(TT_MOE_RESIDUAL_L1_ADDR + offset, TT_MOE_PROJECTED_L1_ADDR + offset, elements);
-''', '''    crate::noc::read_async(id::SECOND, post_norm.coord, post_norm.addr, TT_MOE_RESIDUAL_L1_ADDR + offset, 64);
+''', '''    crate::mesh::noc::read_async(id::SECOND, post_norm.coord, post_norm.addr, TT_MOE_RESIDUAL_L1_ADDR + offset, 64);
     add_f32_range(TT_MOE_RESIDUAL_L1_ADDR + offset, TT_MOE_PROJECTED_L1_ADDR + offset, elements);
-    crate::noc::wait_id(id::SECOND, 0);
+    crate::mesh::noc::wait_id(id::SECOND, 0);
 ''')])
-        self.fails(errors, r'race on MOE_RESIDUAL_L1 of shard (\d+): shard \1 [^ ]*add_f32_range \(moe\.rs:\d+\) and shard \1 [^ ]*noc::read_async')
+        self.fails(errors, r'race on MOE_RESIDUAL_L1 of shard (\d+): shard \1 [^ ]*noc::read_async \(mesh\.rs:\d+\) and shard \1 [^ ]*add_f32_range \(moe\.rs:\d+\)')
 
     def test_store_into_matvec_output_under_block(self):
         # A matvec block reads its strip and the vector and writes its output row until it is waited.
@@ -343,17 +382,17 @@ pub fn mark(addr: u32, value: u32) {
         self.fails(errors, r'race on .*: shard (\d+) [^ ]*blocks_dram \(matvec\.rs:\d+\) and shard \1 [^ ]*blocks_dram ')
 
     def test_store_into_strip_under_token_groups(self):
-        errors = replay([('groups.rs', '''        groups.block(stage_base + buffer * bytes, tokens.outputs, output).wait();''',
-                          '''        let queued = groups.block(stage_base + buffer * bytes, tokens.outputs, output);
-        wr32(stage_base + buffer * bytes, 0);
-        queued.wait();''')], commands=PREFILL)
-        self.fails(errors, r'race on .*groups::dram \(groups\.rs:\d+\) and .*groups::dram \(groups\.rs:\d+\)')
+        errors = replay([('matvec.rs', '''            groups.block(stage_base + buffer * bytes, tokens.outputs, output).wait();''',
+                          '''            let queued = groups.block(stage_base + buffer * bytes, tokens.outputs, output);
+            wr32(stage_base + buffer * bytes, 0);
+            queued.wait();''')], commands=PREFILL)
+        self.fails(errors, r'race on .*groups::dram \(matvec\.rs:\d+\) and .*groups::dram \(matvec\.rs:\d+\)')
 
     def test_phase_buffers_overlap(self):
         # Two buffers of one phase placed over each other: the norm's partials over the peers' sums.
-        errors = replay([('norm.rs', '''            partials: l1.fp32(TT_RMS_PARTIAL_L1_ADDR, TT_RMS_PARTIALS),''',
-                          '''            partials: l1.fp32(scalars, TT_RMS_PARTIALS),''')])
-        self.fails(errors, r'norm\.rs:\d+: a buffer at 0x[0-9a-f]+\.\.0x[0-9a-f]+ overlaps one of the same phase')
+        errors = replay([('gpt_oss.rs', '''                partials: l1.fp32(TT_RMS_PARTIAL_L1_ADDR, TT_RMS_PARTIALS),''',
+                          '''                partials: l1.fp32(scalars, TT_RMS_PARTIALS),''')])
+        self.fails(errors, r'gpt_oss\.rs:\d+: a buffer at 0x[0-9a-f]+\.\.0x[0-9a-f]+ overlaps one of the same phase')
 
     def test_unpack_of_undrained_store(self):
         # BRISC's store may still sit in its store buffer when the unpacker reads L1: a drain must come between.
@@ -388,22 +427,23 @@ pub fn mark(addr: u32, value: u32) {
         self.fails(errors, r'mesh\.rs:\d+: the tile stops \(an empty loop\)')
 
     def test_wrapped_range_is_a_hang(self):
-        # `0..n - 1` with n = 0 wraps to four billion trips: a hang on the chip, reported at the range.
+        # `0..n.wrapping_sub(1)` with n = 0 is four billion trips: a hang on the chip, reported at the range (a plain
+        # `n - 1` is an overflow first, test_plain_add_across_the_wrap's kind).
         errors = replay([('attention.rs', '''    for block in 0..full_blocks {
-        sfpu::sfpu_attention_max_block(base + block * GROUP);''', '''    for block in 0..full_blocks - 1 {
+        sfpu::sfpu_attention_max_block(base + block * GROUP);''', '''    for block in 0..full_blocks.wrapping_sub(1) {
         sfpu::sfpu_attention_max_block(base + block * GROUP);''')], commands=PREFILL)
         self.fails(errors, r'attention\.rs:\d+: a loop of 4294967295 trips')
 
     def test_endless_while_is_a_hang(self):
         # A pass's group count rounded down: the owner search's while loop never ends.
-        errors = replay([('passes.rs', '''    let tiles = 1 + prefill_helpers();
-    let groups = count.div_ceil(8);''', '''    let tiles = 1 + prefill_helpers();
-    let groups = count / 8;''')], commands=HOT)
-        self.fails(errors, r'passes\.rs:\d+: a loop past \d+ trips')
+        errors = replay([('prefill.rs', '''        let tiles = 1 + prefill_helpers();
+        let groups = count.div_ceil(8);''', '''        let tiles = 1 + prefill_helpers();
+        let groups = count / 8;''')], commands=HOT)
+        self.fails(errors, r'prefill\.rs:\d+: a loop past \d+ trips')
 
     def test_profile_build(self):
         # The profile build (the `profile` feature: each stage's end stored with the wall clock) replays clean too.
-        fw = fwcheck.Firmware(SRC, GEN, '20b_1chip', extra_features=('profile',))
+        fw = host_model.Firmware(SRC, GEN, HOST, '20b_1chip', extra_features=('profile',))
         self.assertEqual(fw.scenario('20b_1chip', 1, PREFILL).errors, [])
 
     def test_closure_parameter_runs_the_closure(self):
@@ -439,11 +479,156 @@ fn pieces(bytes: u32, mut f: impl FnMut(u32, u32)) {
         let mut sums = j.sfpu_on(_moved);''')])
         self.assertEqual(errors, [])
 
+    # Atomic increments on a counter several agents share. One arrival counter for all peers instead of a slot each:
+    # a fast peer's next barrier's arrival can stand in for a slow peer's, and the wait ends before the slow peer's
+    # writes. The replay's order counted the right peers.
+    def test_shared_counter_stand_in(self):
+        errors = replay([('lib.rs', 'let arrival = TT_L1_ALLGATHER_ARRIVE_ADDR + mesh::peer_index() * 4;',
+                          'let arrival = TT_L1_ALLGATHER_ARRIVE_ADDR;'),
+                         ('mesh.rs', WAIT_ARRIVALS, '''    let me = peer_index();
+    let others = if first <= me && me < first + count { count - 1 } else { count };
+    let target = rd32(TT_L1_ALLGATHER_TARGET_ADDR).wrapping_add(others);
+    wr32(TT_L1_ALLGATHER_TARGET_ADDR, target);
+    while (rd32(TT_L1_ALLGATHER_ARRIVE_ADDR).wrapping_sub(target) as i32) < 0 {
+        fence();
+    }
+}''')])
+        self.fails(errors, r'could stand in for one of theirs')
+
+    # A plain load of a word atomics increment: the barrier takes its next target from the count it sees, but a peer's
+    # next arrival can land first, and then the next barrier waits for an arrival that never comes.
+    def test_counter_read_races_increment(self):
+        errors = replay([('mesh.rs', WAIT_ARRIVALS, '''    let me = peer_index();
+    for peer in first..first + count {
+        if peer != me {
+            let at = TT_L1_ALLGATHER_TARGET_ADDR + peer * 4;
+            let target = rd32(at).wrapping_add(1);
+            wait_reached(TT_L1_ALLGATHER_ARRIVE_ADDR + peer * 4, target);
+            wr32(at, rd32(TT_L1_ALLGATHER_ARRIVE_ADDR + peer * 4));
+        }
+    }
+}''')])
+        self.fails(errors, r'race on L1_ALLGATHER_ARRIVE')
+
+    # One wait over every peer's slot (their sum): which slots it leaves on depends on the schedule, the stand-in again.
+    # A wait loop follows one word.
+    def test_wait_on_several_words(self):
+        errors = replay([('mesh.rs', WAIT_ARRIVALS, '''    let me = peer_index();
+    let mut target = 0u32;
+    for peer in first..first + count {
+        if peer != me {
+            let at = TT_L1_ALLGATHER_TARGET_ADDR + peer * 4;
+            wr32(at, rd32(at).wrapping_add(1));
+            target = target.wrapping_add(rd32(at));
+        }
+    }
+    while (arrived(first, count, me).wrapping_sub(target) as i32) < 0 {
+        fence();
+    }
+}
+
+fn arrived(first: u32, count: u32, me: u32) -> u32 {
+    let mut sum = 0u32;
+    for peer in first..first + count {
+        if peer != me {
+            sum = sum.wrapping_add(rd32(TT_L1_ALLGATHER_ARRIVE_ADDR + peer * 4));
+        }
+    }
+    sum
+}''')])
+        self.fails(errors, r'a wait loop on \d+ words other agents write')
+
+    # Raw unpacks and packs (tti! outside tensix.rs) read and write L1 from their unit's base until a wait on the unit.
+    # The chunk's last scores are done with the keys only once unpacker 0 is waited for; without the wait, the next
+    # chunk's keys arrive over keys the unpacker may still be reading.
+    def test_raw_unpack_until_its_wait(self):
+        keys = '                load_blocks(\n                    cache,\n                    0,\n                    quarter,\n                    span_block + next'
+        errors = replay([('attention.rs', '                tensix::wait(WAIT_UNPACK0);\n' + keys, keys)])
+        self.fails(errors, r'race on ATTENTION_KEY_CHUNK_L1 .*attention\.rs:315')
+
+    # The same for V: the chunk-start wait is what keeps the next chunk's values off the previous chunk's P.V.
+    def test_raw_unpack_values_until_its_wait(self):
+        wait = ("            // The previous chunk's P.V has read its weights and V before they're overwritten.\n"
+                "            tensix::wait(WAIT_FPU | WAIT_UNPACK0);")
+        errors = replay([('attention.rs', wait, '')])
+        self.fails(errors, r'race on ATTENTION_VALUE_CHUNK_L1 .*attention\.rs:416')
+
+    def test_refuses_raw_unpack_through_push(self):
+        self.refused([('attention.rs', 'tti!(Unpacr { ch0_y: 1, flip_src: true, ..Unpacr::B });',
+                       'push(Unpacr { ch0_y: 1, flip_src: true, ..Unpacr::B });')], r'attention\.rs:\d+: push\(Unpacr')
+
+    # A raw unpack runs from its unit's base as last written: without the keys' set_base, unpacker 0 reads the value
+    # chunk the previous P.V left it on, under the next values' NoC read.
+    def test_raw_unpack_from_a_stale_base(self):
+        errors = replay([('attention.rs', '''    set_base(Base::Unpack0, TT_ATTENTION_KEY_CHUNK_L1_ADDR);
+''', '')])
+        self.fails(errors, r'race on ATTENTION_VALUE_CHUNK_L1 .*scores_chunk')
+
+    def test_refuses_raw_unpack_of_unknown_unit(self):
+        self.refused([('attention.rs', 'tti!(Unpacr { ch0_y: 1, flip_src: true, ..Unpacr::B });',
+                       'tti!(Unpacr { unpacker: PAIR as u32, ..Unpacr::B });')],
+                     r'attention\.rs:\d+: Unpacr: which unit it runs on is not a literal')
+
+    # The host's side (src/host), replayed as written: planted bugs in its command handshake and mesh words.
+    def test_host_without_fences(self):
+        # Neither fence: the read back can pass the command words, so GO doesn't order them.
+        errors = replay([('tt_backend.rs', '''    platform::l1_store(shard, slot, addr, words);
+    platform::fence_after_store();''', '''    platform::l1_store(shard, slot, addr, words);'''),
+                         ('tt_backend.rs', '''    platform::fence_before_load();
+    let value = platform::l1_load(shard, slot, addr);''', '''    let value = platform::l1_load(shard, slot, addr);''')])
+        self.fails(errors, r'race on .*tt_backend::token')
+
+    def test_host_go_before_read_back(self):
+        errors = replay([('tt_backend.rs', '''    for shard in 0..shards {
+        l1_read(shard, 0, TT_L1_GO_ADDR);
+    }
+''', '')])
+        self.fails(errors, r'race on .*tt_backend::token')
+
+    def test_host_sentinel_not_cleared(self):
+        # The second command's wait ends on the first's sentinel, before the firmware finished.
+        errors = replay([('tt_backend.rs', '''    l1_write_word(0, 0, TT_L1_SENTINEL_ADDR, 0);
+''', '')], commands=PREFILL)
+        self.fails(errors, r'race on L1_SENTINEL of shard 0: host tt_backend::issue')
+
+    def test_host_chain_down_skips_a_helper(self):
+        errors = replay([('tt_backend.rs', 'mesh.helper(chip, courier, helper + 1) } else { 0 }',
+                          'mesh.helper(chip, courier, helper) } else { 0 }')], helpers=3, commands=HOT,
+                        routing='hot')
+        # Helper 0's chain points back at itself: its own sends count on the word its shard counts on.
+        self.fails(errors, r'L1_CHAIN_ARRIVED .* has writers .*; a counter has one')
+
+    def test_host_exchange_wrong_window(self):
+        # The send address one window off: the courier's register window, not its peer's L1.
+        errors = replay([('tt_backend.rs', 'let offset = (courier * 2) as u64 * WINDOW_BYTES;',
+                          'let offset = (courier * 2 + 1) as u64 * WINDOW_BYTES;')], image='20b_4chips')
+        self.fails(errors, r"no peer tile's L1")
+
+    def test_host_descriptors_not_on_helpers(self):
+        # The helpers read their shard's weights through the descriptors too.
+        errors = replay([('tt_backend.rs', '''        for helper in 0..mesh.helpers {
+            l1_write(shard, 1 + helper, TT_LAYER_DESC_L1_ADDR, &desc[..words]);
+        }
+''', '')], helpers=3, commands=HOT, routing='hot')
+        self.fails(errors, r'helper \d+ of shard \d+: mesh\.rs:\d+: NoC coordinate 0x0 is no tile')
+
+    def test_host_staging_shared(self):
+        # Every shard pointed at shard 0's prefill staging.
+        errors = replay([('tt_backend.rs', 'config.stage_offsets[shard] as u32', 'config.stage_offsets[0] as u32')],
+                        commands=PREFILL)
+        self.fails(errors, r'race on stage of stage 0')
+
+    def test_host_kv_pieces_refused(self):
+        # A full layer's pieces counted from the shard instead of its group's first: the last shards' run off the
+        # chip, which the host's own check refuses before anything is written.
+        with self.assertRaisesRegex(host_model.CheckError, r'refused \(2\)'):
+            replay([('tt_backend.rs', 'let first = shard / pieces * pieces;', 'let first = shard;')],
+                   image='20b_4chips', commands=PREFILL)
 
 def main():
-    global SRC, GEN
-    SRC, GEN = sys.argv[1], sys.argv[2]
-    unittest.main(argv=[sys.argv[0]] + sys.argv[3:], verbosity=2)
+    global SRC, GEN, HOST
+    SRC, GEN, HOST = sys.argv[1], sys.argv[2], sys.argv[3]
+    unittest.main(argv=[sys.argv[0]] + sys.argv[4:], verbosity=2)
 
 
 if __name__ == '__main__':

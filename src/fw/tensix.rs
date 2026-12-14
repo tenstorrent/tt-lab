@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The Tensix from BRISC: waiting for its units, and the run-time DMA register writes the pipelined config uses.
-use crate::hw::{At, TENSIX_REGFILE_BASE, cfg, fence, push, rd32, rdf, unwaited_tensix_work, wr32, wrf};
 use crate::constants::{TT_MVMUL_B_STRIDE_BYTES, TT_MVMUL_TILE_DIM};
+use crate::hw::{At, TENSIX_REGFILE_BASE, cfg, fence, push, rd32, rdf, unwaited_tensix_work, wr32, wrf};
 use crate::isa::*;
 use crate::sfpu;
 use core::marker::PhantomData;
@@ -84,10 +84,21 @@ impl Unpacr {
         assert!(self.unpacker <= 1 && self.ch0_z <= 3 && self.ch0_y <= 3 && self.ch1_z <= 3 && self.ch1_y <= 3);
         let addr_mode = (self.ch1_y << 6) + (self.ch1_z << 4) + (self.ch0_y << 2) + self.ch0_z;
         UnpacrFields {
-            unpack_block_selection: self.unpacker, addr_mode, cfg_context_cnt_inc: 0, cfg_context_id: 0,
-            addr_cnt_context_id: 0, ovrd_thread_id: 1, set_dat_valid: self.flip_src as u32, srcb_bcast: 0,
-            zero_write2: 0, auto_inc_context_id: 0, row_search: 0, search_cache_flush: 0, last: 1,
-        }.word()
+            unpack_block_selection: self.unpacker,
+            addr_mode,
+            cfg_context_cnt_inc: 0,
+            cfg_context_id: 0,
+            addr_cnt_context_id: 0,
+            ovrd_thread_id: 1,
+            set_dat_valid: self.flip_src as u32,
+            srcb_bcast: 0,
+            zero_write2: 0,
+            auto_inc_context_id: 0,
+            row_search: 0,
+            search_cache_flush: 0,
+            last: 1,
+        }
+        .word()
     }
 }
 
@@ -114,10 +125,20 @@ impl Pacr {
     #[inline(always)]
     pub const fn with_rows(self, rows: u32) -> u32 {
         PacrFields {
-            cfg_context: 0, row_pad_zero: 0, dst_access_mode: self.strided as u32, addr_mode: self.addr_mod,
-            addr_cnt_context: 0, zero_write: 0, read_intf_sel: rows, ovrd_thread_id: 0, concat: 0, ctxt_ctrl: 0,
-            flush: 0, last: self.last as u32,
-        }.word()
+            cfg_context: 0,
+            row_pad_zero: 0,
+            dst_access_mode: self.strided as u32,
+            addr_mode: self.addr_mod,
+            addr_cnt_context: 0,
+            zero_write: 0,
+            read_intf_sel: rows,
+            ovrd_thread_id: 0,
+            concat: 0,
+            ctxt_ctrl: 0,
+            flush: 0,
+            last: self.last as u32,
+        }
+        .word()
     }
 }
 
@@ -147,7 +168,8 @@ impl AddrMod {
     pub const fn setc16s(self, index: u32) -> (SetC16, SetC16) {
         assert!(index <= 7 && self.srca_incr <= 63 && self.srcb_incr <= 63 && self.dst_incr <= 1023);
         assert!(self.fidelity_incr <= 3);
-        let ab = self.srca_incr + ((self.srca_clear as u32) << 7) + (self.srcb_incr << 8) + ((self.srcb_clear as u32) << 15);
+        let ab =
+            self.srca_incr + ((self.srca_clear as u32) << 7) + (self.srcb_incr << 8) + ((self.srcb_clear as u32) << 15);
         let dst = self.dst_incr + (self.fidelity_incr << 13) + ((self.fidelity_clear as u32) << 15);
         (SetC16 { reg: 12 + index, value: ab }, SetC16 { reg: 28 + index, value: dst })
     }
@@ -166,9 +188,7 @@ impl PackAddrMod {
 
     pub const fn setc16(self, index: u32) -> SetC16 {
         assert!(index <= 3 && self.ysrc_incr <= 15 && self.ydst_incr <= 15);
-        SetC16 {
-            reg: 37 + index, value: self.ysrc_incr + ((self.ysrc_clear as u32) << 5) + (self.ydst_incr << 6),
-        }
+        SetC16 { reg: 37 + index, value: self.ysrc_incr + ((self.ysrc_clear as u32) << 5) + (self.ydst_incr << 6) }
     }
 }
 
@@ -200,7 +220,13 @@ pub fn pack_source_y_stride(bytes: u32) {
 /// SrcA, SrcB and the pack intermediate's formats; `fpu_fp32`: 32-bit Dst. SFPU loads and stores name their format,
 /// so the default-format bit stays clear.
 pub fn math_pack_config(src_a: Format, src_b: Format, pack_intermediate: Format, fpu_fp32: bool) {
-    cfg(1, ((src_a as u32) << 17) | ((src_b as u32) << 21) | ((pack_intermediate as u32) << 25) | ((fpu_fp32 as u32) << 29));
+    cfg(
+        1,
+        ((src_a as u32) << 17)
+            | ((src_b as u32) << 21)
+            | ((pack_intermediate as u32) << 25)
+            | ((fpu_fp32 as u32) << 29),
+    );
 }
 
 /// Unpacker 0's input tile (uncompressed) and where it goes: SrcA, or Dst (`to_dst`).
@@ -426,7 +452,7 @@ impl Tensix {
         Tensix { _private: () }
     }
 
-    /// The Tensix as every job expects to find it, once at boot (entry.rs's hw_init): the config words no job
+    /// The Tensix as every job expects to find it, once at boot (lib.rs's `entry::hw_init`): the config words no job
     /// changes, the firmware-wide SFPU constants, SrcA, SrcB and Dst zeroed, the AddrMods jobs step their counters by,
     /// unpacker 1's and the packer's X bounds.
     #[inline(always)]
@@ -454,21 +480,18 @@ impl Tensix {
         load_bits32_to_lreg::<0>(0x3F31_7218);
         tti!(SfpConfig { imm: 0, dest: 14, mode: CONFIG_FROM_LREG0 });
 
-        tti!(ZeroSrc {
-            negative_inf: false, single_bank: false, both_banks: true, srcs: ZERO_SRCA | ZERO_SRCB,
-        }); // zero all banks of SrcA and SrcB
-        tti!(ZeroAcc {
-            mode: ZeroMode::All, dst_32b: false, revert: false, addr_mod: 0, index: 0,
-        }); // set zero flags for all Dst rows
+        tti!(ZeroSrc { negative_inf: false, single_bank: false, both_banks: true, srcs: ZERO_SRCA | ZERO_SRCB }); // zero all banks of SrcA and SrcB
+        tti!(ZeroAcc { mode: ZeroMode::All, dst_32b: false, revert: false, addr_mod: 0, index: 0 }); // set zero flags for all Dst rows
         set_addr_mod!(0, AddrMod::NONE);
         set_addr_mod!(1, AddrMod { dst_incr: 4, ..AddrMod::NONE });
         set_addr_mod!(2, AddrMod { srca_incr: 16, srcb_incr: 1, ..AddrMod::NONE });
         set_addr_mod!(3, AddrMod { srca_incr: 16, srcb_incr: 8, ..AddrMod::NONE });
         set_addr_mod!(4, AddrMod { srca_clear: true, srcb_clear: true, fidelity_incr: 1, ..AddrMod::NONE });
         set_addr_mod!(5, AddrMod { srca_incr: 16, ..AddrMod::NONE });
-        set_addr_mod!(6, AddrMod {
-            srca_clear: true, srcb_clear: true, dst_incr: 8, fidelity_clear: true, ..AddrMod::NONE
-        });
+        set_addr_mod!(
+            6,
+            AddrMod { srca_clear: true, srcb_clear: true, dst_incr: 8, fidelity_clear: true, ..AddrMod::NONE }
+        );
         set_addr_mod!(7, AddrMod { srca_clear: true, srcb_clear: true, fidelity_clear: true, ..AddrMod::NONE });
         set_pack_addr_mod!(0, PackAddrMod::NONE);
         set_pack_addr_mod!(1, PackAddrMod { ysrc_incr: 4, ..PackAddrMod::NONE });
@@ -605,8 +628,11 @@ impl<Out: Element> SfpuJob<'_, Out> {
     }
 
     /// The same, reading `other`'s rows too (written by the same unit: one wait); the result is in `rows`'.
-    pub fn sfpu_on_both<'a, W: Writer, R, S>(&mut self, rows: InDst<'a, W, R>, other: InDst<'a, W, S>)
-        -> InDst<'a, BySfpu, R> {
+    pub fn sfpu_on_both<'a, W: Writer, R, S>(
+        &mut self,
+        rows: InDst<'a, W, R>,
+        other: InDst<'a, W, S>,
+    ) -> InDst<'a, BySfpu, R> {
         let _ = (rows, other);
         W::sfpu_waits();
         InDst { _held: PhantomData }
@@ -614,7 +640,7 @@ impl<Out: Element> SfpuJob<'_, Out> {
 }
 
 impl<Out: Element> SfpuJob<'_, Out> {
-    /// The SFPU body recorded at replay slot `START` (`LEN` instructions; entry.rs's hw_init records them).
+    /// The SFPU body recorded at replay slot `START` (`LEN` instructions; `entry::hw_init` records them).
     #[inline(always)]
     pub fn replay<const START: u32, const LEN: u32>(&mut self) {
         const { assert!(START + LEN <= REPLAY_SLOTS) };
@@ -806,9 +832,7 @@ impl Matvec<'_> {
     /// Four 16-column tiles: the strip's to SrcA, the vector's to SrcB.
     fn unpack64(&mut self) {
         tti!(Unpacr { flip_src: true, ..Unpacr::A });
-        tti!(IncAdcZw {
-            adcs: ADC_UNPACK0, ch1_w: 0, ch1_z: 0, ch0_w: 0, ch0_z: 4,
-        }); // UNPACR's source-Z increment is only two bits
+        tti!(IncAdcZw { adcs: ADC_UNPACK0, ch1_w: 0, ch1_z: 0, ch0_w: 0, ch0_z: 4 }); // UNPACR's source-Z increment is only two bits
         tti!(Unpacr { ch0_y: 1, flip_src: true, ..Unpacr::B });
     }
 
@@ -822,9 +846,7 @@ impl Matvec<'_> {
         if self.weights == Format::Bfp8 {
             tti!(MvMul { flip: FLIP_SRCA | FLIP_SRCB, broadcast_srcb_row: true, addr_mod: 7, dst_row: 8 });
         } else {
-            tti!(MvMul {
-                flip: FLIP_NONE, broadcast_srcb_row: true, addr_mod: 4, dst_row: 8,
-            }); // rewind A/B and advance to the low SrcA fidelity phase
+            tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: true, addr_mod: 4, dst_row: 8 }); // rewind A/B and advance to the low SrcA fidelity phase
             tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: true, addr_mod: 2, dst_row: 0 });
             tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: true, addr_mod: 2, dst_row: 8 });
             tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: true, addr_mod: 2, dst_row: 0 });
@@ -837,16 +859,25 @@ impl Matvec<'_> {
 /// call it directly).
 pub fn reset_state() {
     tti!(SetAdcXy {
-        adcs: ADC_UNPACK0 | ADC_UNPACK1 | ADC_PACK, ch1_y: 0, ch1_x: 0, ch0_y: 0, ch0_x: 0, set: CH0_Y | CH1_Y,
+        adcs: ADC_UNPACK0 | ADC_UNPACK1 | ADC_PACK,
+        ch1_y: 0,
+        ch1_x: 0,
+        ch0_y: 0,
+        ch0_x: 0,
+        set: CH0_Y | CH1_Y,
     }); // reset Y on both unpackers and packer, preserving X bounds
     tti!(SetAdcZw {
-        adcs: ADC_UNPACK0 | ADC_UNPACK1 | ADC_PACK, ch1_w: 0, ch1_z: 0, ch0_w: 0, ch0_z: 0,
+        adcs: ADC_UNPACK0 | ADC_UNPACK1 | ADC_PACK,
+        ch1_w: 0,
+        ch1_z: 0,
+        ch0_w: 0,
+        ch0_z: 0,
         set: CH0_Z | CH0_W | CH1_Z | CH1_W,
     });
     tti!(RESET_RWCS);
 }
 
-// The token groups' matvec (groups.rs).
+// The token groups' matvec (matvec.rs's `groups`).
 
 /// A token's Dst rows: group g's eight in rows 16 g..
 const fn dst(token: u32) -> u32 {
@@ -868,8 +899,14 @@ impl Matvec<'_> {
     /// `count` tokens' inputs in token groups from `input_base` (`columns` values wide), their outputs
     /// `pack_row_bytes` a row; `stride`: the bytes from one token's output to the next's when one pack base serves
     /// them all (else 0).
-    pub fn token_groups(&mut self, input_base: u32, columns: u32, pack_row_bytes: u32, stride: u32, count: u32)
-        -> TokenGroups<'_> {
+    pub fn token_groups(
+        &mut self,
+        input_base: u32,
+        columns: u32,
+        pack_row_bytes: u32,
+        stride: u32,
+        count: u32,
+    ) -> TokenGroups<'_> {
         // An unpack takes four K rows of a group.
         const UNPACK_DATUMS: u32 = 4 * 8 * TT_MVMUL_TILE_DIM;
         let k_tiles = columns / TT_MVMUL_TILE_DIM;
@@ -966,9 +1003,7 @@ impl<'m> TokenGroups<'m> {
             tti!(SetAdcXy { adcs: ADC_PACK, ch1_y: 0, ch1_x: 0, ch0_y: 0, ch0_x: 0, set: CH0_Y | CH1_Y });
             for token in 0..count {
                 if token != 0 && token % 8 == 0 {
-                    push(SetAdc {
-                        adcs: ADC_PACK, channel: Channel::Ch0, dim: Dim::Y, value: dst(token),
-                    }); // the next group's rows
+                    push(SetAdc { adcs: ADC_PACK, channel: Channel::Ch0, dim: Dim::Y, value: dst(token) }); // the next group's rows
                 }
                 tti!(Pacr { addr_mod: 3, rows: 1, last: true, ..Pacr::ALL });
             }
@@ -1068,9 +1103,7 @@ fn math64(weights: Format) {
         tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: false, addr_mod: 3, dst_row: 8 });
         tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: false, addr_mod: 3, dst_row: 0 });
         if phase != 0 {
-            tti!(MvMul {
-                flip: FLIP_NONE, broadcast_srcb_row: false, addr_mod: 4, dst_row: 8,
-            }); // rewind A/B, low SrcA fidelity phase
+            tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: false, addr_mod: 4, dst_row: 8 }); // rewind A/B, low SrcA fidelity phase
         }
     }
     tti!(MvMul { flip: FLIP_SRCA | FLIP_SRCB, broadcast_srcb_row: false, addr_mod: 7, dst_row: 8 });
@@ -1098,9 +1131,7 @@ fn math_pair(weights: Format) {
         tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: false, addr_mod: 5, dst_row: 16 });
         tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: false, addr_mod: 0, dst_row: 8 });
         if phase != 0 {
-            tti!(MvMul {
-                flip: FLIP_NONE, broadcast_srcb_row: false, addr_mod: 4, dst_row: 24,
-            }); // rewind A/B, low SrcA fidelity phase
+            tti!(MvMul { flip: FLIP_NONE, broadcast_srcb_row: false, addr_mod: 4, dst_row: 24 }); // rewind A/B, low SrcA fidelity phase
         }
     }
     tti!(MvMul { flip: FLIP_SRCA | FLIP_SRCB, broadcast_srcb_row: false, addr_mod: 7, dst_row: 24 });
@@ -1127,12 +1158,17 @@ fn math_pairs<const PAIR: u32, const BOTH: bool>(weights: Format) {
         }
         if phase != 0 {
             tti!(MvMul {
-                flip: FLIP_NONE, broadcast_srcb_row: false, addr_mod: 4, dst_row: 32 * PAIR + if BOTH { 24 } else { 8 },
+                flip: FLIP_NONE,
+                broadcast_srcb_row: false,
+                addr_mod: 4,
+                dst_row: 32 * PAIR + if BOTH { 24 } else { 8 },
             }); // rewind A/B, next fidelity phase
         }
     }
     tti!(MvMul {
-        flip: if PAIR == 1 { FLIP_SRCA | FLIP_SRCB } else { FLIP_SRCB }, broadcast_srcb_row: false, addr_mod: 7,
+        flip: if PAIR == 1 { FLIP_SRCA | FLIP_SRCB } else { FLIP_SRCB },
+        broadcast_srcb_row: false,
+        addr_mod: 7,
         dst_row: 32 * PAIR + if BOTH { 24 } else { 8 },
     });
 }
@@ -1260,8 +1296,11 @@ impl<'t, Out> TileJob<'t, Out> {
 
     /// The same, over `rows`, once their last user is done with them.
     #[inline(always)]
-    pub fn to_dst_over<'a, W: Writer, R: DstRows>(&mut self, tile: InSrcA, rows: InDst<'a, W, R>)
-        -> InDst<'a, ByFpu, R> {
+    pub fn to_dst_over<'a, W: Writer, R: DstRows>(
+        &mut self,
+        tile: InSrcA,
+        rows: InDst<'a, W, R>,
+    ) -> InDst<'a, ByFpu, R> {
         let _ = (tile, rows);
         W::fpu_waits();
         move_to_dst::<R>();
@@ -1278,8 +1317,11 @@ impl<'t, Out> TileJob<'t, Out> {
 
     /// The same, reading `other`'s rows too (as `SfpuJob::sfpu_on_both`).
     #[inline(always)]
-    pub fn sfpu_on_both<'a, W: Writer, R, S>(&mut self, rows: InDst<'a, W, R>, other: InDst<'a, W, S>)
-        -> InDst<'a, BySfpu, R> {
+    pub fn sfpu_on_both<'a, W: Writer, R, S>(
+        &mut self,
+        rows: InDst<'a, W, R>,
+        other: InDst<'a, W, S>,
+    ) -> InDst<'a, BySfpu, R> {
         let _ = (rows, other);
         W::sfpu_waits();
         InDst { _held: PhantomData }

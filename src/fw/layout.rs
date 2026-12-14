@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! L1 layout: prefill's buffers (constants.h's tt_prefill_layout, as this image's mapping has them), and every
+//! L1 layout: prefill's buffers (prefill_layout, as this image's mapping has them), and every
 //! stage's buffers as lists that the build checks (below); and the records kept in L1: the host's layer descriptors
 //! and a prefill task's words (`task`).
 use crate::constants::*;
@@ -30,12 +30,21 @@ const fn pass_groups(shards: u32) -> u32 {
     if shards > TT_MAX_SHARDS { 4 } else { 2 }
 }
 
-/// A prefill batch's buffers (constants.h's TtPrefillLayout): two alternating BF16 vectors, the token groups of
-/// matvec inputs, each row's outputs (in the MoE half its router logits, later an expert pass's down slices, later
-/// still a quarter as many rows' four, read back for their reduction), an expert pass's down input groups and the
-/// batch's residual slots.
+/// An attention half's batch: 32 rows on one chip (each Q, K, V and output projection strip read once for 32 rows),
+/// 16 across chips, where L1 has no room for 32; its attention runs TT_MVMUL_ROWS_MAX rows a pass. The MoE half's
+/// router batches stay TT_MVMUL_ROWS_MAX rows.
+const fn batch_rows(shards: u32) -> u32 {
+    if shards > TT_MAX_SHARDS { TT_MVMUL_ROWS_MAX } else { 2 * TT_MVMUL_ROWS_MAX }
+}
+
+/// A prefill batch's buffers (for its 16-row router batches): two alternating BF16
+/// vectors, the token groups of matvec inputs, each row's outputs (in the MoE half its router logits, later an expert
+/// pass's down slices, later still a quarter as many rows' four, read back for their reduction), an expert pass's
+/// down input groups and the batch's residual slots (the MoE half's `rows` of them below `end`, an attention half's
+/// `batch` below `batch_end`: the rest lie over the MoE half's routed order, idle in the attention half).
 pub struct PrefillLayout {
     pub rows: u32,
+    pub batch: u32,
     pub row_output: u32,
     pub row_output_bytes: u32,
     pub down_input: u32,
@@ -44,6 +53,7 @@ pub struct PrefillLayout {
     pub down_bytes: u32,
     pub residual: u32,
     pub end: u32,
+    pub batch_end: u32,
 }
 
 const fn max(a: u32, b: u32) -> u32 {
@@ -60,21 +70,29 @@ const fn row_output_bytes(shards: u32) -> u32 {
 
 const fn prefill_layout(shards: u32) -> PrefillLayout {
     let rows = TT_MVMUL_ROWS_MAX;
+    let batch = batch_rows(shards);
     let groups = pass_groups(shards) * TT_PREFILL_DIM_GROUP_BYTES;
-    let row_output = TT_PREFILL_STAGE_L1_ADDR + 2 * TT_PREFILL_VECTOR_BYTES + max(groups, 2 * TT_PREFILL_GROUP_BYTES);
+    // The token groups: an expert pass's, a batch's Q, K and V inputs, and across chips the output projection's
+    // outputs (a vector apart; on one chip its inputs are OUTPUT_GROUPS).
+    let inputs = max(groups, batch / 8 * TT_PREFILL_DIM_GROUP_BYTES);
+    let row_output = TT_PREFILL_STAGE_L1_ADDR
+        + 2 * TT_PREFILL_VECTOR_BYTES
+        + if shards > TT_MAX_SHARDS { max(inputs, batch * TT_PREFILL_VECTOR_BYTES) } else { inputs };
     let row_output_bytes = row_output_bytes(shards);
-    let down_input = row_output + rows * row_output_bytes;
+    let down_input = row_output + batch * row_output_bytes;
     // In 128-byte steps: the reduction unpacks a row's four slices as one array of four-block steps.
     let down_bytes = (residual_blocks_max(shards) * TT_MVMUL_TILE_DIM * 2 + 32).next_multiple_of(128);
     let residual = down_input + groups;
+    let slot = residual_blocks_max(shards) * TT_MVMUL_TILE_DIM * 4;
     let moe = 8 * pass_groups(shards) * down_bytes;
     let end = if rows * TT_GPT_OSS_MAX_EXPERTS * 4 > rows * row_output_bytes || moe > rows * row_output_bytes {
         !0 // the MoE half's outputs don't fit the rows' outputs
     } else {
-        residual + TT_MVMUL_ROWS_MAX * residual_blocks_max(shards) * TT_MVMUL_TILE_DIM * 4
+        residual + rows * slot
     };
     PrefillLayout {
         rows,
+        batch,
         row_output,
         row_output_bytes,
         down_input,
@@ -83,12 +101,21 @@ const fn prefill_layout(shards: u32) -> PrefillLayout {
         down_bytes,
         residual,
         end,
+        batch_end: residual + batch * slot,
     }
 }
 
 /// This image's.
 pub const PREFILL: PrefillLayout = prefill_layout(SHARDS);
-const _: () = assert!(prefill_layout(8).end <= TT_PREFILL_EXPERT_END_L1_ADDR && prefill_layout(32).end <= TT_PREFILL_EXPERT_END_L1_ADDR);
+const _: () = assert!(
+    prefill_layout(8).end <= TT_PREFILL_BIAS_STAGE_L1_ADDR
+        && prefill_layout(32).end <= TT_PREFILL_BIAS_STAGE_L1_ADDR
+        && prefill_layout(8).batch_end <= TT_PREFILL_ROUTES_L1_ADDR
+        && prefill_layout(32).batch_end <= TT_PREFILL_ROUTES_L1_ADDR
+);
+
+/// This image's attention batch.
+pub const BATCH_ROWS: u32 = PREFILL.batch;
 
 /// Two BF16 vectors, alternating between consecutive tokens (a peer may already be gathering into the next one's).
 pub const fn vector(row: u32) -> u32 {
@@ -110,7 +137,8 @@ pub const fn moe_input(slot: u32) -> u32 {
 }
 
 /// A prefill batch's attention inputs by piece: the KV head group's pieces (one each of its shards; the whole row on
-/// one chip), piece p's rows from row p * TT_MVMUL_ROWS_MAX, so each shard sends its pieces to the group once a batch.
+/// one chip), piece p's rows from row p * TT_MVMUL_ROWS_MAX (its queries, an attention pass's) or p * BATCH_ROWS (its
+/// keys and values, the batch's), so each shard sends its pieces to the group once a pass.
 /// A row's piece of its queries (roped; the piece's query heads), of its key (FP32, before RoPE) and of its value
 /// (BF16; 64 bytes a piece of one block, else the piece's blocks).
 pub const KV_BLOCKS: u32 = TT_KV_ROW_BLOCKS / SHARDS;
@@ -120,8 +148,9 @@ pub const QUERY_ROW_BYTES: u32 = PIECE_HEADS * TT_GPT_OSS_HEAD_SIZE * 2;
 pub const KEY_ROW_BYTES: u32 = KV_BLOCKS * TT_MVMUL_TILE_DIM * 4;
 pub const VALUE_ROW_BYTES: u32 = (KV_BLOCKS * TT_MVMUL_TILE_DIM).div_ceil(32) * 64;
 const _: () = assert!(
-    PIECES * KV_BLOCKS * TT_MVMUL_TILE_DIM == TT_GPT_OSS_HEAD_SIZE &&
-        TT_PREFILL_VALUE_L1_ADDR + PIECES * TT_MVMUL_ROWS_MAX * VALUE_ROW_BYTES <= TT_ROPE_COS_L1_ADDR
+    PIECES * KV_BLOCKS * TT_MVMUL_TILE_DIM == TT_GPT_OSS_HEAD_SIZE
+        && TT_PREFILL_VALUE_L1_ADDR + PIECES * BATCH_ROWS * VALUE_ROW_BYTES <= TT_ROPE_COS_L1_ADDR
+        && TT_PREFILL_KEY_F32_L1_ADDR + PIECES * BATCH_ROWS * KEY_ROW_BYTES <= TT_ATTENTION_KEY_F32_L1_ADDR
 );
 
 pub const fn query(piece: u32, row: u32) -> u32 {
@@ -129,11 +158,11 @@ pub const fn query(piece: u32, row: u32) -> u32 {
 }
 
 pub const fn key_f32(piece: u32, row: u32) -> u32 {
-    TT_PREFILL_KEY_F32_L1_ADDR + (piece * TT_MVMUL_ROWS_MAX + row) * KEY_ROW_BYTES
+    TT_PREFILL_KEY_F32_L1_ADDR + (piece * BATCH_ROWS + row) * KEY_ROW_BYTES
 }
 
 pub const fn value_row(piece: u32, row: u32) -> u32 {
-    TT_PREFILL_VALUE_L1_ADDR + (piece * TT_MVMUL_ROWS_MAX + row) * VALUE_ROW_BYTES
+    TT_PREFILL_VALUE_L1_ADDR + (piece * BATCH_ROWS + row) * VALUE_ROW_BYTES
 }
 
 /// A prefill row's roped key, as the cache rows hold it.
@@ -148,7 +177,8 @@ pub const fn value(row: u32, tile: u32) -> u32 {
     value_row(piece, row) + (piece * KV_BLOCKS % 2 + tile % KV_BLOCKS) * TT_MVMUL_TILE_DIM * 2
 }
 
-/// Prefill's norms, eight rows a group (one a local peer: its owner), a batch's two groups in two sets of buffers:
+/// Prefill's norms, eight rows a group (one a local peer: its owner), a batch's groups in a set of buffers each
+/// (on one chip four, over decode's residual, idle in an attention half; across chips two):
 /// the owner's row input (the whole row, FP32) and the norm weights (the weights' unpack counts from the input, at
 /// most 256 rows of 64 values on). Across chips the batch's rows go in one exchange: past decode's residual (which
 /// the token embeddings use), the couriers' chip stage (every row's chip slices, a slice apart), then each tile's own
@@ -158,6 +188,7 @@ pub mod norm {
 
     pub const ROWS: u32 = 8;
     pub const SET: u32 = 0x6000;
+    pub const SETS: u32 = BATCH_ROWS / ROWS;
     pub const WEIGHT_OFFSET: u32 = 0x3000;
     pub const STAGE_OFFSET: u32 = 0x12000;
     pub const OWN_OFFSET: u32 = 0x1D400;
@@ -168,18 +199,25 @@ pub mod norm {
 
     const _: () = {
         assert!(TT_PREFILL_NORM_INPUT_L1_ADDR >= TT_RMS_SCALAR_L1_ADDR + 2 * TT_MAX_SHARDS * 4);
-        assert!(SHARDS == PEERS
-            || TT_PREFILL_NORM_INPUT_L1_ADDR + OWN_OFFSET + TT_MVMUL_ROWS_MAX * OWN_BYTES <= TT_PREFILL_MOE_INPUT_L1_ADDR);
-        assert!(TT_PREFILL_NORM_INPUT_L1_ADDR + 2 * SET <= TT_MOE_RESIDUAL_L1_ADDR
-            && TT_MOE_RESIDUAL_L1_ADDR + RESIDUAL.bytes <= STAGE);
+        assert!(
+            SHARDS == PEERS
+                || TT_PREFILL_NORM_INPUT_L1_ADDR + OWN_OFFSET + TT_MVMUL_ROWS_MAX * OWN_BYTES
+                    <= TT_PREFILL_MOE_INPUT_L1_ADDR
+        );
+        assert!(if SHARDS > PEERS {
+            TT_PREFILL_NORM_INPUT_L1_ADDR + SETS * SET <= TT_MOE_RESIDUAL_L1_ADDR
+                && TT_MOE_RESIDUAL_L1_ADDR + RESIDUAL.bytes <= STAGE
+        } else {
+            TT_PREFILL_NORM_INPUT_L1_ADDR + SETS * SET <= TT_PREFILL_MOE_INPUT_L1_ADDR
+        });
         assert!(TT_GPT_OSS_DIM * 4 <= WEIGHT_OFFSET && WEIGHT_OFFSET + TT_GPT_OSS_DIM * 4 <= SET);
         assert!(SHARDS == PEERS || STAGE_OFFSET + TT_MVMUL_ROWS_MAX * CHIP_BYTES <= OWN_OFFSET);
         assert!(WEIGHT_OFFSET / (64 * 4) + TT_GPT_OSS_DIM.div_ceil(64) <= 256);
-        assert!(TT_MVMUL_ROWS_MAX <= 2 * ROWS && ROWS <= PEERS && TT_MVMUL_ROWS_MAX * 2880 <= TT_PCIE_STAGE_BYTES);
+        assert!(BATCH_ROWS <= SETS * ROWS && ROWS <= PEERS && TT_MVMUL_ROWS_MAX * 2880 <= TT_PCIE_STAGE_BYTES);
     };
 
     pub const fn input(row: u32) -> u32 {
-        TT_PREFILL_NORM_INPUT_L1_ADDR + row / ROWS % 2 * SET
+        TT_PREFILL_NORM_INPUT_L1_ADDR + row / ROWS % SETS * SET
     }
 
     pub const fn weight(row: u32) -> u32 {
@@ -195,14 +233,21 @@ pub mod norm {
     }
 }
 
-/// Across chips, a batch's gathered attention outputs: the output projection's token groups, over the MoE half's
-/// inputs (idle from the next batch's norm groups to the norm groups after). A shard's heads are a group's 8 group
+/// A batch's gathered attention outputs: the output projection's token groups. Across chips over the MoE half's
+/// inputs (idle from the next batch's norm groups to the norm groups after): a shard's heads are a group's 8 group
 /// rows on from the shard's first (2 KB), a chip's (its shards' in order) one write a group, which a command and the
-/// stage hold.
-pub const OUTPUT_GROUPS: u32 = TT_PREFILL_MOE_INPUT_L1_ADDR;
-const _: () = assert!(SHARDS == PEERS
-    || (TT_PREFILL_GROUP_BYTES / (SHARDS / PEERS) <= TT_NOC_MAX_BULK_BYTES
-        && TT_MVMUL_ROWS_MAX / 8 * TT_PREFILL_GROUP_BYTES / (SHARDS / PEERS) <= TT_PCIE_STAGE_BYTES));
+/// stage hold. On one chip just below the PCIe stage, over the norm outputs and the attention scratch (both idle from
+/// the attention outputs' gather to the projection's end).
+pub const OUTPUT_GROUPS: u32 = if SHARDS > PEERS {
+    TT_PREFILL_MOE_INPUT_L1_ADDR
+} else {
+    TT_PCIE_STAGE_ADDR - BATCH_ROWS / 8 * TT_PREFILL_GROUP_BYTES
+};
+const _: () = assert!(
+    SHARDS == PEERS
+        || (TT_PREFILL_GROUP_BYTES / (SHARDS / PEERS) <= TT_NOC_MAX_BULK_BYTES
+            && TT_MVMUL_ROWS_MAX / 8 * TT_PREFILL_GROUP_BYTES / (SHARDS / PEERS) <= TT_PCIE_STAGE_BYTES)
+);
 
 /// An expert pass's most rows: TT_PREFILL_PASS_GROUPS_MAX token groups, a group tile's own groups at most its down
 /// input set's; the reduction reads back DOWN_ROWS rows' slices at a time. A tile computes up to TILE_ROWS of a
@@ -225,7 +270,8 @@ pub const fn pass_set(n: u32) -> u32 {
     if n & 1 != 0 { TT_PREFILL_DOWN_INPUT2_L1_ADDR } else { PREFILL.down_input }
 }
 
-pub const CHIP_STRIDE: u32 = if SHARDS > TT_MAX_SHARDS { TT_PREFILL_CHIP_GROUP_BYTES } else { TT_PREFILL_DIM_GROUP_BYTES };
+pub const CHIP_STRIDE: u32 =
+    if SHARDS > TT_MAX_SHARDS { TT_PREFILL_CHIP_GROUP_BYTES } else { TT_PREFILL_DIM_GROUP_BYTES };
 
 /// A buffer: its address, size and alignment.
 #[derive(Clone, Copy)]
@@ -322,15 +368,33 @@ const EMBEDDING: [Region; 5] =
     [LAYER_DESCS, RESIDUAL, ROPE_TABLES, PCIE_STAGE, region(TT_RMS_WEIGHT_L1_ADDR, TT_GPT_OSS_DIM * 2)];
 /// The attention norm, with Q's, K's and V's biases and Q's first two strips read meanwhile.
 const ATTENTION_NORM: [Region; 12] = [
-    LAYER_DESCS, RESIDUAL, ROPE_TABLES, PCIE_STAGE, NORM_WEIGHT, NORM_SCALARS, NORM_OUTPUT, NORM_PARTIALS,
-    region(TT_ATTENTION_QUERY_F32_L1_ADDR, DECODE_Q_BYTES), KEY, VALUE, bf16_strips(TT_GPT_OSS_DIM, 2),
+    LAYER_DESCS,
+    RESIDUAL,
+    ROPE_TABLES,
+    PCIE_STAGE,
+    NORM_WEIGHT,
+    NORM_SCALARS,
+    NORM_OUTPUT,
+    NORM_PARTIALS,
+    region(TT_ATTENTION_QUERY_F32_L1_ADDR, DECODE_Q_BYTES),
+    KEY,
+    VALUE,
+    bf16_strips(TT_GPT_OSS_DIM, 2),
 ];
 /// Q, K and V (FP32 Q and K, BF16 V; with a spread cache the KV head group's pieces gathered), roped into the BF16
 /// query and key.
 const ATTENTION_INPUTS: [Region; 11] = [
-    LAYER_DESCS, RESIDUAL, ROPE_TABLES, PCIE_STAGE, NORM_OUTPUT, bf16_strips(TT_GPT_OSS_DIM, 3),
-    region(TT_ATTENTION_QUERY_F32_L1_ADDR, DECODE_Q_BYTES), region(TT_ATTENTION_QUERY_L1_ADDR, DECODE_GROUP_QUERY_BYTES),
-    KEY, region(TT_ATTENTION_KEY_L1_ADDR, TT_GPT_OSS_HEAD_SIZE * 2), VALUE,
+    LAYER_DESCS,
+    RESIDUAL,
+    ROPE_TABLES,
+    PCIE_STAGE,
+    NORM_OUTPUT,
+    bf16_strips(TT_GPT_OSS_DIM, 3),
+    region(TT_ATTENTION_QUERY_F32_L1_ADDR, DECODE_Q_BYTES),
+    region(TT_ATTENTION_QUERY_L1_ADDR, DECODE_GROUP_QUERY_BYTES),
+    KEY,
+    region(TT_ATTENTION_KEY_L1_ADDR, TT_GPT_OSS_HEAD_SIZE * 2),
+    VALUE,
 ];
 // An attention pass's own (decode's and prefill's): the sinks, a chunk's keys and values, the scores' packed blocks,
 // their softmax weights, the scores and the statistics pattern.
@@ -346,7 +410,11 @@ const PASS_SCRATCH: [Region; 7] = [
 /// A token's attention pass: its query faces, the pass's scratch, the saves (spread caches) and the gathered output.
 const fn attention() -> Regions {
     let mut list = Regions::of(&[
-        LAYER_DESCS, RESIDUAL, ROPE_TABLES, PCIE_STAGE, region(TT_ATTENTION_QUERY_L1_ADDR, DECODE_GROUP_QUERY_BYTES),
+        LAYER_DESCS,
+        RESIDUAL,
+        ROPE_TABLES,
+        PCIE_STAGE,
+        region(TT_ATTENTION_QUERY_L1_ADDR, DECODE_GROUP_QUERY_BYTES),
         region(TT_ATTENTION_QUERY_FACE_L1_ADDR, TT_ATTENTION_QUERY_FACE_BYTES),
     ]);
     list.add_all(&PASS_SCRATCH);
@@ -356,32 +424,60 @@ const fn attention() -> Regions {
 }
 /// The output gather with the projection's bias and first strips read meanwhile, then the projection.
 const OUTPUT_PROJECTION: [Region; 7] = [
-    LAYER_DESCS, RESIDUAL, ROPE_TABLES, PCIE_STAGE, ATTENTION_OUT,
-    region(TT_MOE_PROJECTED_L1_ADDR, (TT_GPT_OSS_DIM + 63) * 4), bf16_strips(TT_GPT_OSS_QUERY_WIDTH, 3),
+    LAYER_DESCS,
+    RESIDUAL,
+    ROPE_TABLES,
+    PCIE_STAGE,
+    ATTENTION_OUT,
+    region(TT_MOE_PROJECTED_L1_ADDR, (TT_GPT_OSS_DIM + 63) * 4),
+    bf16_strips(TT_GPT_OSS_QUERY_WIDTH, 3),
 ];
 /// The post-attention norm, with the router's bias and first strips read meanwhile, then the router.
 const ROUTER: [Region; 10] = [
-    LAYER_DESCS, RESIDUAL, ROPE_TABLES, PCIE_STAGE, NORM_WEIGHT, NORM_SCALARS, NORM_OUTPUT, NORM_PARTIALS,
-    region(TT_BF16_MVMUL_OUT_L1_ADDR, EXPERTS * 4), bf16_strips(TT_GPT_OSS_DIM, 3),
+    LAYER_DESCS,
+    RESIDUAL,
+    ROPE_TABLES,
+    PCIE_STAGE,
+    NORM_WEIGHT,
+    NORM_SCALARS,
+    NORM_OUTPUT,
+    NORM_PARTIALS,
+    region(TT_BF16_MVMUL_OUT_L1_ADDR, EXPERTS * 4),
+    bf16_strips(TT_GPT_OSS_DIM, 3),
 ];
 /// The experts: each one's gate and up (the down biases already in their outputs), SwiGLU into the hidden vectors,
 /// the down projections.
 const EXPERT: [Region; 10] = [
-    LAYER_DESCS, RESIDUAL, ROPE_TABLES, PCIE_STAGE, NORM_OUTPUT, region(TT_SWIGLU_GATE_L1_ADDR, TT_SWIGLU_EXPERT_BYTES),
-    region(TT_SWIGLU_UP_L1_ADDR, TT_SWIGLU_EXPERT_BYTES), region(TT_BFP8_STAGE_L1_ADDR, 3 * TT_BFP8_STRIP_BYTES),
-    region(TT_MOE_HIDDEN_L1_ADDR, 4 * TT_SWIGLU_OUTPUT_BYTES), region(TT_MOE_DOWN4_L1_ADDR, 4 * TT_MOE_DOWN4_EXPERT_BYTES),
+    LAYER_DESCS,
+    RESIDUAL,
+    ROPE_TABLES,
+    PCIE_STAGE,
+    NORM_OUTPUT,
+    region(TT_SWIGLU_GATE_L1_ADDR, TT_SWIGLU_EXPERT_BYTES),
+    region(TT_SWIGLU_UP_L1_ADDR, TT_SWIGLU_EXPERT_BYTES),
+    region(TT_BFP8_STAGE_L1_ADDR, 3 * TT_BFP8_STRIP_BYTES),
+    region(TT_MOE_HIDDEN_L1_ADDR, 4 * TT_SWIGLU_OUTPUT_BYTES),
+    region(TT_MOE_DOWN4_L1_ADDR, 4 * TT_MOE_DOWN4_EXPERT_BYTES),
 ];
 /// The output norm and the LM head, a chunk of logits at a time.
 const FINAL_LOGITS: [Region; 9] = [
-    LAYER_DESCS, RESIDUAL, PCIE_STAGE, NORM_WEIGHT, NORM_SCALARS, NORM_OUTPUT, NORM_PARTIALS,
-    region(TT_BF16_MVMUL_OUT_L1_ADDR, TT_SWIGLU_GATE_L1_ADDR - TT_BF16_MVMUL_OUT_L1_ADDR), bf16_strips(TT_GPT_OSS_DIM, 3),
+    LAYER_DESCS,
+    RESIDUAL,
+    PCIE_STAGE,
+    NORM_WEIGHT,
+    NORM_SCALARS,
+    NORM_OUTPUT,
+    NORM_PARTIALS,
+    region(TT_BF16_MVMUL_OUT_L1_ADDR, TT_SWIGLU_GATE_L1_ADDR - TT_BF16_MVMUL_OUT_L1_ADDR),
+    bf16_strips(TT_GPT_OSS_DIM, 3),
 ];
 
-// Prefill's buffers live together, stage by stage, as for decode: a batch's TT_MVMUL_ROWS_MAX rows' buffers row by
-// row. Through the whole command: the layer descriptors and the PCIe stage; through a batch's attention half, its
-// RoPE tables and residual slots.
-const ROWS: u32 = TT_MVMUL_ROWS_MAX;
-const SLOTS: Region = region(PREFILL.residual, PREFILL.end - PREFILL.residual);
+// Prefill's buffers live together, stage by stage, as for decode: an attention batch's BATCH_ROWS rows' buffers (a
+// router batch's TT_MVMUL_ROWS_MAX) row by row, an attention pass's TT_MVMUL_ROWS_MAX. Through the whole command:
+// the layer descriptors and the PCIe stage; through a batch's attention half, its RoPE tables and residual slots.
+const ROWS: u32 = BATCH_ROWS;
+const SLOTS: Region = region(PREFILL.residual, PREFILL.batch_end - PREFILL.residual);
+const MOE_SLOTS: Region = region(PREFILL.residual, PREFILL.end - PREFILL.residual);
 
 const fn command(list: &mut Regions) {
     list.add(LAYER_DESCS);
@@ -390,28 +486,28 @@ const fn command(list: &mut Regions) {
 
 const fn batch(list: &mut Regions) {
     command(list);
-    list.add(Region { addr: TT_PREFILL_ROPE_L1_ADDR, bytes: ROWS * TT_PREFILL_ROPE_BYTES, align: 64 });
+    list.add(Region { addr: TT_PREFILL_ROPE_L1_ADDR, bytes: TT_MVMUL_ROWS_MAX * TT_PREFILL_ROPE_BYTES, align: 64 });
     list.add(SLOTS);
 }
 
 /// A batch's norms: both sets, each row's BF16 output, and across chips the chip stage and each row's own slice;
 /// without `outputs`, only what posting them ahead writes.
-const fn norms(list: &mut Regions, outputs: bool) {
+const fn norms(list: &mut Regions, outputs: bool, rows: u32) {
     if outputs {
         list.add(NORM_SCALARS);
         list.add(NORM_PARTIALS);
     }
     let mut row = 0;
-    while row < ROWS {
+    while row < rows {
         list.add(region(norm::input(row), TT_GPT_OSS_DIM * 4));
         list.add(region(norm::weight(row), TT_GPT_OSS_DIM * 4));
         row += norm::ROWS;
     }
     if SHARDS > PEERS {
-        list.add(region(norm::STAGE, ROWS * norm::CHIP_BYTES));
+        list.add(region(norm::STAGE, rows * norm::CHIP_BYTES));
     }
     let mut row = 0;
-    while row < ROWS {
+    while row < rows {
         if SHARDS > PEERS {
             list.add(region(norm::own(row), residual_blocks_max(SHARDS) * TT_MVMUL_TILE_DIM * 4));
         }
@@ -422,11 +518,9 @@ const fn norms(list: &mut Regions, outputs: bool) {
     }
 }
 
-/// Across chips, a batch's gathered attention outputs (and its output projection's).
+/// A batch's gathered attention outputs.
 const fn output_groups(list: &mut Regions) {
-    if SHARDS > PEERS {
-        list.add(region(OUTPUT_GROUPS, ROWS / 8 * TT_PREFILL_GROUP_BYTES));
-    }
+    list.add(region(OUTPUT_GROUPS, ROWS / 8 * TT_PREFILL_GROUP_BYTES));
 }
 
 const fn groups(list: &mut Regions) {
@@ -461,7 +555,7 @@ const fn prefill_embeddings() -> Regions {
 const fn prefill_attention_norm() -> Regions {
     let mut list = Regions::new();
     batch(&mut list);
-    norms(&mut list, true);
+    norms(&mut list, true, ROWS);
     groups(&mut list);
     row_outputs(&mut list);
     kvs(&mut list);
@@ -477,8 +571,10 @@ const fn prefill_qkv() -> Regions {
     groups(&mut list);
     row_outputs(&mut list);
     kvs(&mut list);
-    output_groups(&mut list);
-    norms(&mut list, false);
+    if SHARDS > PEERS {
+        output_groups(&mut list);
+    }
+    norms(&mut list, false, ROWS);
     list.add(bf16_strips(TT_GPT_OSS_DIM, 3));
     list
 }
@@ -489,13 +585,11 @@ const fn prefill_output_projection() -> Regions {
     let mut list = Regions::new();
     batch(&mut list);
     groups(&mut list);
+    output_groups(&mut list);
+    row_outputs(&mut list);
     if SHARDS > PEERS {
-        output_groups(&mut list);
-        row_outputs(&mut list);
         kvs(&mut list);
-        norms(&mut list, false);
-    } else {
-        row_outputs(&mut list);
+        norms(&mut list, false, ROWS);
     }
     list.add(bf16_strips(TT_GPT_OSS_QUERY_WIDTH, 3));
     list
@@ -503,12 +597,13 @@ const fn prefill_output_projection() -> Regions {
 
 const QUARTERS: u32 = if SHARDS > TT_GPT_OSS_KV_HEADS { SHARDS / TT_GPT_OSS_KV_HEADS } else { 1 };
 const OWNED_HEADS: u32 = TT_GPT_OSS_QUERY_HEADS / SHARDS;
-const ATTENTION_OUT_ROWS: Region = region(TT_PREFILL_ATTENTION_OUT_L1_ADDR, ROWS * OWNED_HEADS * TT_GPT_OSS_HEAD_SIZE * 2);
+const ATTENTION_OUT_ROWS: Region =
+    region(TT_PREFILL_ATTENTION_OUT_L1_ADDR, ROWS * OWNED_HEADS * TT_GPT_OSS_HEAD_SIZE * 2);
 
 /// The rows' attention: their roped queries and staged faces, keys and values, decode's pass scratch, the saves and
 /// the rows' output slices (tt_prefill_attention_fits' sizes), and a sliding layer's one-token output.
 const fn prefill_attention() -> Regions {
-    let faces = (ROWS * OWNED_HEADS * QUARTERS).div_ceil(TT_GPT_OSS_QUERY_GROUP);
+    let faces = (TT_MVMUL_ROWS_MAX * OWNED_HEADS * QUARTERS).div_ceil(TT_GPT_OSS_QUERY_GROUP);
     let mut list = Regions::new();
     batch(&mut list);
     groups(&mut list);
@@ -549,10 +644,10 @@ const ROUTES: Region = region(TT_PREFILL_ROUTES_L1_ADDR, TT_PREFILL_MAX_TOKENS *
 const fn prefill_router() -> Regions {
     let mut list = Regions::new();
     command(&mut list);
-    list.add(SLOTS);
-    norms(&mut list, true);
+    list.add(MOE_SLOTS);
+    norms(&mut list, true, TT_MVMUL_ROWS_MAX);
     groups(&mut list);
-    list.add(region(PREFILL.router, ROWS * TT_GPT_OSS_MAX_EXPERTS * 4));
+    list.add(region(PREFILL.router, TT_MVMUL_ROWS_MAX * TT_GPT_OSS_MAX_EXPERTS * 4));
     list.add(bf16_strips(TT_GPT_OSS_DIM, 3));
     list.add(region(TT_BF16_MVMUL_OUT_L1_ADDR, EXPERTS * 4));
     list.add(ROUTES);
@@ -567,8 +662,9 @@ const fn prefill_passes() -> Regions {
     list.add(ROUTES);
     list.add(region(TT_PREFILL_ORDER_L1_ADDR, TT_PREFILL_MAX_TOKENS * 4 * 4));
     list.add(region(TT_PREFILL_EXPERT_END_L1_ADDR, TT_GPT_OSS_MAX_EXPERTS * 4));
+    list.add(region(TT_PREFILL_BIAS_STAGE_L1_ADDR, TT_PREFILL_BIAS_STAGE_BYTES));
     let mut slot = 0;
-    while slot < ROWS {
+    while slot < TT_MVMUL_ROWS_MAX {
         list.add(region(moe_input(slot), INPUT_BYTES));
         slot += 1;
     }
@@ -584,13 +680,16 @@ const fn prefill_passes() -> Regions {
     list
 }
 
+// An expert matvec's bias blocks fit the bias stage at any offset in a 64-byte line (passes::expert_bias).
+const _: () = assert!((max(TT_MOE_BLOCKS.div_ceil(8), residual_blocks_max(8)) + 1) * 32 <= TT_PREFILL_BIAS_STAGE_BYTES);
+
 /// The reduction: rows' four down slices read back and the residual slots.
 const fn prefill_reduction() -> Regions {
     let mut list = Regions::new();
     command(&mut list);
     list.add(ROUTES);
     list.add(region(down_slice(0, 0), DOWN_ROWS * 4 * PREFILL.down_bytes));
-    list.add(SLOTS);
+    list.add(MOE_SLOTS);
     list
 }
 
@@ -639,40 +738,104 @@ const fn words(addr: u32, count: u32) -> Region {
 }
 
 const CONTROL: [Region; 44] = [
-    word(TT_L1_SENTINEL_ADDR), word(TT_L1_GO_ADDR), word(TT_L1_COMMAND_ADDR), word(TT_L1_TOKEN_FLAGS_ADDR),
-    word(TT_L1_TOKEN_INDEX_ADDR), word(TT_L1_LAYER_POSITION_ADDR), word(TT_L1_LAYER_COUNT_ADDR),
-    word(TT_L1_PREFILL_COUNT_ADDR), word(TT_L1_PEER_INDEX_ADDR), word(TT_L1_TOKEN_OUTPUT_NORM_COORD_ADDR),
-    word(TT_L1_TOKEN_OUTPUT_NORM_SRC_ADDR), word(TT_L1_TOKEN_OUTPUT_WEIGHT_COORD_ADDR),
-    word(TT_L1_TOKEN_OUTPUT_WEIGHT_SRC_ADDR), word(TT_L1_TOKEN_LOGITS_COORD_ADDR), word(TT_L1_TOKEN_LOGITS_SRC_ADDR),
-    word(TT_L1_SHARD_INDEX_ADDR), words(TT_L1_SHARD_COORD_ADDR, TT_MAX_SHARDS),
-    words(TT_L1_EMBEDDING_STRIPE_ADDR, 2 * TT_MAX_SHARDS), word(TT_L1_PROFILE_MARK_ADDR),
-    words(TT_L1_PROFILE_STAGE_ADDR, TT_PROFILE_STAGES), word(TT_L1_ATOMIC_RESULT_ADDR),
-    word(TT_L1_TOKEN_LOGITS_MID_ADDR), words(TT_L1_ALLGATHER_ARRIVE_ADDR, TT_MAX_SHARDS),
-    words(TT_L1_ALLGATHER_TARGET_ADDR, TT_MAX_SHARDS), words(TT_L1_EMBEDDING_DMA_ADDR, 2), word(TT_L1_ROPE_COORD_ADDR),
-    word(TT_L1_ROPE_SRC_ADDR), word(TT_L1_PREFILL_STAGE_COORD_ADDR), word(TT_L1_PREFILL_STAGE_SRC_ADDR),
-    word(TT_L1_PARTNER_COORD_ADDR), word(TT_L1_HELPER_SEQUENCE_ADDR), word(TT_L1_HELPER_DONE_ADDR),
-    words(TT_L1_HELPER_TASK_ADDR, TT_HELPER_TASK_WORDS), word(TT_L1_HELPER_RUNS_ADDR),
-    words(TT_L1_PREFILL_TASK_ADDR, TT_PREFILL_TASK_WORDS), words(TT_L1_PREFILL_PARTNER_DONE_ADDR, TT_MAX_HELPERS),
-    word(TT_L1_HELPER_COUNT_ADDR), words(TT_L1_HELPER_COORD_ADDR, TT_MAX_HELPERS), word(TT_L1_CHAIN_UP_ADDR),
-    word(TT_L1_CHAIN_DOWN_ADDR), word(TT_L1_CHAIN_ARRIVED_ADDR), word(TT_L1_CHAIN_CONSUMED_ADDR),
-    word(TT_L1_CHAIN_ARRIVED_SRC_ADDR), word(TT_L1_CHAIN_CONSUMED_SRC_ADDR),
+    word(TT_L1_SENTINEL_ADDR),
+    word(TT_L1_GO_ADDR),
+    word(TT_L1_COMMAND_ADDR),
+    word(TT_L1_TOKEN_FLAGS_ADDR),
+    word(TT_L1_TOKEN_INDEX_ADDR),
+    word(TT_L1_LAYER_POSITION_ADDR),
+    word(TT_L1_LAYER_COUNT_ADDR),
+    word(TT_L1_PREFILL_COUNT_ADDR),
+    word(TT_L1_PEER_INDEX_ADDR),
+    word(TT_L1_TOKEN_OUTPUT_NORM_COORD_ADDR),
+    word(TT_L1_TOKEN_OUTPUT_NORM_SRC_ADDR),
+    word(TT_L1_TOKEN_OUTPUT_WEIGHT_COORD_ADDR),
+    word(TT_L1_TOKEN_OUTPUT_WEIGHT_SRC_ADDR),
+    word(TT_L1_TOKEN_LOGITS_COORD_ADDR),
+    word(TT_L1_TOKEN_LOGITS_SRC_ADDR),
+    word(TT_L1_SHARD_INDEX_ADDR),
+    words(TT_L1_SHARD_COORD_ADDR, TT_MAX_SHARDS),
+    words(TT_L1_EMBEDDING_STRIPE_ADDR, 2 * TT_MAX_SHARDS),
+    word(TT_L1_PROFILE_MARK_ADDR),
+    words(TT_L1_PROFILE_STAGE_ADDR, TT_PROFILE_STAGES),
+    word(TT_L1_ATOMIC_RESULT_ADDR),
+    word(TT_L1_TOKEN_LOGITS_MID_ADDR),
+    words(TT_L1_ALLGATHER_ARRIVE_ADDR, TT_MAX_SHARDS),
+    words(TT_L1_ALLGATHER_TARGET_ADDR, TT_MAX_SHARDS),
+    words(TT_L1_EMBEDDING_DMA_ADDR, 2),
+    word(TT_L1_ROPE_COORD_ADDR),
+    word(TT_L1_ROPE_SRC_ADDR),
+    word(TT_L1_PREFILL_STAGE_COORD_ADDR),
+    word(TT_L1_PREFILL_STAGE_SRC_ADDR),
+    word(TT_L1_PARTNER_COORD_ADDR),
+    word(TT_L1_HELPER_SEQUENCE_ADDR),
+    word(TT_L1_HELPER_DONE_ADDR),
+    words(TT_L1_HELPER_TASK_ADDR, TT_HELPER_TASK_WORDS),
+    word(TT_L1_HELPER_RUNS_ADDR),
+    words(TT_L1_PREFILL_TASK_ADDR, TT_PREFILL_TASK_WORDS),
+    words(TT_L1_PREFILL_PARTNER_DONE_ADDR, TT_MAX_HELPERS),
+    word(TT_L1_HELPER_COUNT_ADDR),
+    words(TT_L1_HELPER_COORD_ADDR, TT_MAX_HELPERS),
+    word(TT_L1_CHAIN_UP_ADDR),
+    word(TT_L1_CHAIN_DOWN_ADDR),
+    word(TT_L1_CHAIN_ARRIVED_ADDR),
+    word(TT_L1_CHAIN_CONSUMED_ADDR),
+    word(TT_L1_CHAIN_ARRIVED_SRC_ADDR),
+    word(TT_L1_CHAIN_CONSUMED_SRC_ADDR),
 ];
 
 // constants.rs's other L1 addresses: each names a buffer, so each lies in a buffer of some stage (and across chips,
 // TT_PREFILL_PASS_STAGE_L1_ADDR too).
-const ADDRESSES: [u32; 48] = [
-    TT_PCIE_STAGE_ADDR, TT_PCIE_EXCHANGE_ADDR, TT_LAYER_DESC_L1_ADDR, TT_MVMUL_B_L1_ADDR, TT_MOE_HIDDEN_L1_ADDR,
-    TT_BF16_MVMUL_OUT_L1_ADDR, TT_SWIGLU_GATE_L1_ADDR, TT_SWIGLU_UP_L1_ADDR, TT_SWIGLU_OUT_L1_ADDR,
-    TT_BFP8_STAGE_L1_ADDR, TT_BF16_STAGE_L1_ADDR, TT_PREFILL_ATTENTION_OUT_L1_ADDR, TT_ATTENTION_OUTPUT_SAVE_L1_ADDR,
-    TT_ATTENTION_QUERY_F32_L1_ADDR, TT_ATTENTION_QUERY_L1_ADDR, TT_ATTENTION_KEY_F32_L1_ADDR, TT_ATTENTION_KEY_L1_ADDR,
-    TT_ATTENTION_VALUE_L1_ADDR, TT_ATTENTION_OUT_L1_ADDR, TT_PREFILL_QUERY_L1_ADDR, TT_PREFILL_KEY_F32_L1_ADDR,
-    TT_PREFILL_KV_L1_ADDR, TT_PREFILL_VALUE_L1_ADDR, TT_ROPE_COS_L1_ADDR, TT_ROPE_SIN_L1_ADDR, TT_RMS_PARTIAL_L1_ADDR,
-    TT_RMS_SCALAR_L1_ADDR, TT_PREFILL_NORM_INPUT_L1_ADDR, TT_MOE_RESIDUAL_L1_ADDR, TT_MOE_PROJECTED_L1_ADDR,
-    TT_RMS_WEIGHT_L1_ADDR, TT_MOE_DOWN4_L1_ADDR, TT_ATTENTION_SINK_L1_ADDR, TT_ATTENTION_DOT_L1_ADDR,
-    TT_ATTENTION_P_L1_ADDR, TT_ATTENTION_SCORE_L1_ADDR, TT_ATTENTION_STATS_L1_ADDR, TT_ATTENTION_QUERY_FACE_L1_ADDR,
-    TT_ATTENTION_KEY_CHUNK_L1_ADDR, TT_ATTENTION_VALUE_CHUNK_L1_ADDR, TT_PREFILL_TOKENS_L1_ADDR, TT_PREFILL_ROPE_L1_ADDR,
-    TT_PREFILL_STAGE_L1_ADDR, TT_PREFILL_MOE_INPUT_L1_ADDR, TT_PREFILL_DOWN_INPUT2_L1_ADDR, TT_PREFILL_ROUTES_L1_ADDR,
-    TT_PREFILL_ORDER_L1_ADDR, TT_PREFILL_EXPERT_END_L1_ADDR,
+const ADDRESSES: [u32; 49] = [
+    TT_PCIE_STAGE_ADDR,
+    TT_PCIE_EXCHANGE_ADDR,
+    TT_LAYER_DESC_L1_ADDR,
+    TT_MVMUL_B_L1_ADDR,
+    TT_MOE_HIDDEN_L1_ADDR,
+    TT_BF16_MVMUL_OUT_L1_ADDR,
+    TT_SWIGLU_GATE_L1_ADDR,
+    TT_SWIGLU_UP_L1_ADDR,
+    TT_SWIGLU_OUT_L1_ADDR,
+    TT_BFP8_STAGE_L1_ADDR,
+    TT_BF16_STAGE_L1_ADDR,
+    TT_PREFILL_ATTENTION_OUT_L1_ADDR,
+    TT_ATTENTION_OUTPUT_SAVE_L1_ADDR,
+    TT_ATTENTION_QUERY_F32_L1_ADDR,
+    TT_ATTENTION_QUERY_L1_ADDR,
+    TT_ATTENTION_KEY_F32_L1_ADDR,
+    TT_ATTENTION_KEY_L1_ADDR,
+    TT_ATTENTION_VALUE_L1_ADDR,
+    TT_ATTENTION_OUT_L1_ADDR,
+    TT_PREFILL_QUERY_L1_ADDR,
+    TT_PREFILL_KEY_F32_L1_ADDR,
+    TT_PREFILL_KV_L1_ADDR,
+    TT_PREFILL_VALUE_L1_ADDR,
+    TT_ROPE_COS_L1_ADDR,
+    TT_ROPE_SIN_L1_ADDR,
+    TT_RMS_PARTIAL_L1_ADDR,
+    TT_RMS_SCALAR_L1_ADDR,
+    TT_PREFILL_NORM_INPUT_L1_ADDR,
+    TT_MOE_RESIDUAL_L1_ADDR,
+    TT_MOE_PROJECTED_L1_ADDR,
+    TT_RMS_WEIGHT_L1_ADDR,
+    TT_MOE_DOWN4_L1_ADDR,
+    TT_ATTENTION_SINK_L1_ADDR,
+    TT_ATTENTION_DOT_L1_ADDR,
+    TT_ATTENTION_P_L1_ADDR,
+    TT_ATTENTION_SCORE_L1_ADDR,
+    TT_ATTENTION_STATS_L1_ADDR,
+    TT_ATTENTION_QUERY_FACE_L1_ADDR,
+    TT_ATTENTION_KEY_CHUNK_L1_ADDR,
+    TT_ATTENTION_VALUE_CHUNK_L1_ADDR,
+    TT_PREFILL_TOKENS_L1_ADDR,
+    TT_PREFILL_ROPE_L1_ADDR,
+    TT_PREFILL_STAGE_L1_ADDR,
+    TT_PREFILL_MOE_INPUT_L1_ADDR,
+    TT_PREFILL_DOWN_INPUT2_L1_ADDR,
+    TT_PREFILL_ROUTES_L1_ADDR,
+    TT_PREFILL_ORDER_L1_ADDR,
+    TT_PREFILL_EXPERT_END_L1_ADDR,
+    TT_PREFILL_BIAS_STAGE_L1_ADDR,
 ];
 
 const fn mapped(addr: u32) -> bool {
@@ -703,8 +866,10 @@ const _: () = {
         while i < list.n as usize {
             let r = list.r[i];
             assert!(r.bytes == 0 || r.addr >= TT_MVMUL_B_L1_ADDR, "a stage's buffer overlaps the image");
-            assert!(r.addr + r.bytes <= TT_L1_SENTINEL_ADDR || r.addr >= TT_LAYER_DESC_L1_ADDR,
-                    "a stage's buffer overlaps the control block");
+            assert!(
+                r.addr + r.bytes <= TT_L1_SENTINEL_ADDR || r.addr >= TT_LAYER_DESC_L1_ADDR,
+                "a stage's buffer overlaps the control block"
+            );
             i += 1;
         }
         stage += 1;
@@ -713,8 +878,10 @@ const _: () = {
     assert!(control.bad() == 0, "two control block words overlap (or one is misaligned)");
     let mut i = 0;
     while i < CONTROL.len() {
-        assert!(TT_L1_SENTINEL_ADDR <= CONTROL[i].addr && CONTROL[i].addr + CONTROL[i].bytes <= TT_LAYER_DESC_L1_ADDR,
-                "a control block word lies outside the block");
+        assert!(
+            TT_L1_SENTINEL_ADDR <= CONTROL[i].addr && CONTROL[i].addr + CONTROL[i].bytes <= TT_LAYER_DESC_L1_ADDR,
+            "a control block word lies outside the block"
+        );
         i += 1;
     }
     let mut i = 0;
@@ -722,7 +889,10 @@ const _: () = {
         assert!(mapped(ADDRESSES[i]), "an L1 address constant lies in no stage's buffer");
         i += 1;
     }
-    assert!(SHARDS == PEERS || mapped(TT_PREFILL_PASS_STAGE_L1_ADDR), "an L1 address constant lies in no stage's buffer");
+    assert!(
+        SHARDS == PEERS || mapped(TT_PREFILL_PASS_STAGE_L1_ADDR),
+        "an L1 address constant lies in no stage's buffer"
+    );
 };
 
 // The host's layer descriptor in L1 (constants.rs's TT_LAYER_REF_* and TT_LAYER_WORD_* layout): where each of a
@@ -803,9 +973,9 @@ pub mod task {
     //! (prefill_partner_words, prefill_partner_send) and its attention and combine tasks name their words by index
     //! (prefill_word); K and V and the expert passes' tasks are records.
     use crate::constants::*;
-    use crate::groups::Chain;
     use crate::hw::{Vol, at};
     use crate::layout::DramWords;
+    use crate::matvec::groups::Chain;
 
     #[repr(C)]
     pub struct Head {

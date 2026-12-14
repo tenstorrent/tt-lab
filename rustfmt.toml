@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+edition = "2024"
+max_width = 120
+use_small_heuristics = "Max"

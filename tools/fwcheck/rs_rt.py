@@ -132,6 +132,27 @@ def sx64(v):
     return v - (1 << 64) if v >> 63 else v
 
 
+def ovf(v, t, site):
+    """A plain `+ - *` of integer type t (bits, signed): its value, or the panic a debug build takes when it doesn't
+    fit (intended wraps say so: wrapping_add and the rest)."""
+    if isinstance(v, Unk):
+        return v
+    bits, signed = t
+    lo, hi = (-(1 << (bits - 1)), 1 << (bits - 1)) if signed else (0, 1 << bits)
+    if not lo <= v < hi:
+        raise FirmwareError(site, f'arithmetic overflow: {v} is no {"i" if signed else "u"}{bits} (a debug build panics)')
+    return v
+
+
+def shamt(b, bits, site):
+    """A shift's amount: the panic a debug build takes at the operand's width or more."""
+    if isinstance(b, Unk):
+        return b
+    if not 0 <= b < bits:
+        raise FirmwareError(site, f'a shift by {b} of a {bits}-bit value (a debug build panics)')
+    return b
+
+
 def udiv(a, b):
     if isinstance(a, Unk) or isinstance(b, Unk):
         return UNK
@@ -478,8 +499,17 @@ class L1View:
     def __init__(self, addr, n, esize):
         self.addr, self.n, self.esize = addr, n, esize
 
-    def at(self, first, n):
+    def at(self, first, n, site):
+        """Values first.. (n of them), within the buffer."""
+        if not any(isinstance(v, Unk) for v in (first, n, self.n)) and first + n > self.n:
+            raise FirmwareError(site, f'values {first}..{first + n} of a buffer of {self.n}')
         return L1View((self.addr + first * self.esize) & 0xffffffff, n, self.esize)
+
+    def index(self, i, site):
+        """Value i's address, i checked against the buffer's length as a debug build checks it."""
+        if not isinstance(i, Unk) and not isinstance(self.n, Unk) and not 0 <= i < self.n:
+            raise FirmwareError(site, f'value {i} of a buffer of {self.n}')
+        return (self.addr + self.esize * i) & 0xffffffff
 
 
 class Placer:
