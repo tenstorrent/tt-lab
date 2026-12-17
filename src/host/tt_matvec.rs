@@ -16,23 +16,6 @@ const BFP8_TILE_DATUM_BYTES: usize = 256;
 const DIM_ROW_BLOCKS: usize = 2880 / 16;
 const BFP8_STRIP_EXP_BYTES: usize = DIM_ROW_BLOCKS * BFP8_TILE_EXP_BYTES;
 
-/// The Dst's internal FP32 encoding (exponent and mantissa swapped in the high half) and back.
-fn dst_decode_bf16(x: u32) -> u32 {
-    (x & 0x8000) | ((x & 255) << 7) | ((x >> 8) & 127)
-}
-
-fn dst_encode_bf16(x: u32) -> u32 {
-    (x & 0x8000) | ((x & 127) << 8) | ((x >> 7) & 255)
-}
-
-pub fn dst_decode_fp32(x: u32) -> u32 {
-    (dst_decode_bf16(x >> 16) << 16) | (x & 0xFFFF)
-}
-
-pub fn dst_encode_fp32(x: u32) -> u32 {
-    (dst_encode_bf16(x >> 16) << 16) | (x & 0xFFFF)
-}
-
 /// A mantissa aligned to exponent `exp` from `exp_value` (rounded, a negative one toward zero), unchanged if not below.
 #[inline(always)]
 fn align_man(man: u32, sign: u32, exp_value: i32, exp: i32) -> u32 {
@@ -196,21 +179,14 @@ fn bfp8_src(shared_exp: u8, packed: u8) -> u32 {
     (if magnitude != 0 { bf16 } else { sign * 0xFF80 }) << 3
 }
 
-/// One output row group in Dst's internal encoding: decoded, the tile's MVMUL added, encoded again.
+/// One output row group (FP32 bits) with the tile's MVMUL added.
 #[inline(always)]
 fn tile_add<const PHASE: u32>(a: Tile, b: &[u32], chain: &mut [u32; 16]) {
-    let mut dst = [0; TILE_DIM];
-    for (dst, &value) in dst.iter_mut().zip(&*chain) {
-        *dst = dst_decode_fp32(value);
-    }
-    mvmul_rows::<PHASE>(a, b[..TILE_DIM].try_into().unwrap(), &mut dst);
-    for (value, &dst) in chain.iter_mut().zip(&dst) {
-        *value = dst_encode_fp32(dst);
-    }
+    mvmul_rows::<PHASE>(a, b[..TILE_DIM].try_into().unwrap(), chain);
 }
 
 /// BF16 tiles (k_tiles, a multiple of 4) against SrcB rows of 16 values, accumulated into two chains (tile k into
-/// chain k % 2) in Dst's internal encoding: each group of four tiles in phase 0, then in phase 1.
+/// chain k % 2) as FP32 bits: each group of four tiles in phase 0, then in phase 1.
 pub fn matvec_bf16(tiles: &[u8], b_value_rows: &[u32], k_tiles: usize, chains: &mut [[u32; 16]; 2]) {
     assert!(k_tiles % 4 == 0);
     for base in (0..k_tiles).step_by(4) {
@@ -537,6 +513,6 @@ mod tests {
             matvec_bfp8(&bfp8, &b, &mut chains);
             fold(&chains);
         }
-        assert_eq!(digest, 0xac18c694);
+        assert_eq!(digest, 0x5cedc694);
     }
 }

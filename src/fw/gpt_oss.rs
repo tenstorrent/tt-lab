@@ -130,7 +130,7 @@ pub mod vocab {
     //! logits.
     use crate::constants::*;
     use crate::gpt_oss::norm;
-    use crate::hw::{bf16_to_f32, fence, fence_l1, rd16, rd32, wrf};
+    use crate::hw::{fence, fence_l1, rd32, wr32};
     use crate::matvec::{self, Dram, Next};
     use crate::mesh::noc::{self, id};
     use crate::mesh::{self, SHARDS, residual_elements, residual_first};
@@ -224,17 +224,19 @@ pub mod vocab {
         let elements = residual_elements(shard, SHARDS);
         embedding_read(token, first, elements);
         fence();
-        // Pointer-style (one compare on the source address): an index would stay a third induction variable beside the
-        // two addresses.
+        // Two values a word: a BF16 is its FP32's high half, and a slice is whole blocks. Pointer-style (one compare on
+        // the source address): an index would stay a third induction variable beside the two addresses.
         let (mut input, end, mut residual) = (
             TT_RMS_WEIGHT_L1_ADDR + first * 2,
             TT_RMS_WEIGHT_L1_ADDR + (first + elements) * 2,
             TT_MOE_RESIDUAL_L1_ADDR + first * 4,
         );
         while input != end {
-            wrf(residual, bf16_to_f32(rd16(input)));
-            input += 2;
-            residual += 4;
+            let pair = rd32(input);
+            wr32(residual, pair << 16);
+            wr32(residual + 4, pair & 0xFFFF_0000);
+            input += 4;
+            residual += 8;
         }
         fence_l1(); // prefill's slot write (NoC) and decode's norm (unpacker) read the residual
     }

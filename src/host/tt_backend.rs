@@ -95,11 +95,11 @@ pub struct Mesh {
     pub shard_channels: [u32; PEERS],
     pub shard_endpoints: [u32; PEERS],
     pub worker_columns: [u32; MAX_CHIPS],
-    pub helper_columns: [[u32; TT_MAX_HELPERS as usize]; MAX_CHIPS],
+    pub helper_columns: [[u32; TT_HELPERS as usize]; MAX_CHIPS],
     /// Each chip's address of each chip's tile windows over PCIe.
     pub peer_bars: [[u64; MAX_CHIPS]; MAX_CHIPS],
 }
-const _: () = assert!(size_of::<Mesh>() == 544);
+const _: () = assert!(size_of::<Mesh>() == 480);
 
 impl Mesh {
     pub fn worker(&self, chip: usize, local: usize) -> u32 {
@@ -135,7 +135,6 @@ pub fn configure_mesh(mesh: &Mesh) {
         }
         l1_write_word(shard, 0, TT_L1_PARTNER_COORD_ADDR, mesh.helper(chip, courier, 0));
         l1_write_word(shard, 0, TT_L1_HELPER_RUNS_ADDR, mesh.helper_runs);
-        l1_write_word(shard, 0, TT_L1_HELPER_COUNT_ADDR, mesh.helpers as u32);
         l1_write_word(shard, 0, TT_L1_CHAIN_UP_ADDR, 0);
         l1_write_word(shard, 0, TT_L1_CHAIN_DOWN_ADDR, mesh.helper(chip, courier, 0));
         for helper in 0..mesh.helpers {
@@ -367,15 +366,17 @@ pub fn write_token_config(mesh: &Mesh, config: &TokenConfig) -> u32 {
 /// A tile's soft reset register, every RISC's reset bit, and BRISC's.
 const SOFT_RESET: u32 = 0xFFB1_21B0;
 const ALL_RISCV_RESET: u32 = 0x47800;
-const BRISC_RESET: u32 = 0x800;
+pub const BRISC_RESET: u32 = 0x800;
 
-/// The image (its bytes from L1 address 0) on every tile, then BRISC out of reset on every tile.
-pub fn start_firmware(mesh: &Mesh, image: &[u8]) {
+/// The image (its bytes from L1 address 0) on every tile, then BRISC out of reset on every tile, and the idle tiles
+/// started (platform.rs's start_idle). With `resident`, the tiles' L1 still holds the image from an earlier start (a
+/// rest keeps L1), and only its run-once code, which the matvec input overwrote, is written again.
+pub fn start_firmware(mesh: &Mesh, image: &[u8], resident: bool) {
     let tiles = (1 + mesh.helpers) * mesh.shards;
     let scratch_end = (TT_L1_ARC_FW_SCRATCH_ADDR + TT_L1_ARC_FW_SCRATCH_SIZE) as usize;
     let counters = [0u32; TT_MAX_SHARDS as usize];
     let helper_words = [0u32; 2 + TT_HELPER_TASK_WORDS as usize];
-    let prefill_words = [0u32; (TT_PREFILL_TASK_WORDS + TT_MAX_HELPERS) as usize];
+    let prefill_words = [0u32; (TT_PREFILL_TASK_WORDS + TT_HELPERS) as usize];
     let chain_words = [0u32; 6];
     for tile in 0..tiles {
         let (shard, slot) = (tile % mesh.shards, tile / mesh.shards);
@@ -389,23 +390,33 @@ pub fn start_firmware(mesh: &Mesh, image: &[u8]) {
         l1_write(shard, slot, TT_L1_HELPER_SEQUENCE_ADDR, &helper_words);
         l1_write(shard, slot, TT_L1_PREFILL_TASK_ADDR, &prefill_words);
         l1_write(shard, slot, TT_L1_CHAIN_ARRIVED_ADDR, &chain_words);
-        l1_write_bytes(shard, slot, 0, &image[..TT_L1_ARC_FW_SCRATCH_ADDR as usize]);
-        l1_write_bytes(shard, slot, scratch_end as u32, &image[scratch_end..]);
+        if resident {
+            l1_write_bytes(shard, slot, TT_MVMUL_B_L1_ADDR, &image[TT_MVMUL_B_L1_ADDR as usize..]);
+        } else {
+            l1_write_bytes(shard, slot, 0, &image[..TT_L1_ARC_FW_SCRATCH_ADDR as usize]);
+            l1_write_bytes(shard, slot, scratch_end as u32, &image[scratch_end..]);
+        }
+        // What the boot code stores to SOFT_RESET_0: under ttsim the TRISCs stay held (TT_BOOT_SOFT_RESET_ADDR).
+        let soft_reset = if platform::silicon() { 0x40000 } else { ALL_RISCV_RESET & !BRISC_RESET };
+        l1_write_word(shard, slot, TT_BOOT_SOFT_RESET_ADDR, soft_reset);
     }
     for tile in 0..tiles {
         let (shard, slot) = (tile % mesh.shards, tile / mesh.shards);
         l1_read(shard, slot, TT_L1_GO_ADDR);
         reg_write(shard, slot, SOFT_RESET, ALL_RISCV_RESET & !BRISC_RESET);
     }
+    platform::start_idle(image);
 }
 
-/// Every RISC of every tile back in reset.
+/// Every RISC of every tile back in reset, each reset landed (before a rest can gate the tile's clock).
 pub fn stop_firmware(mesh: &Mesh) {
     for shard in 0..mesh.shards {
         for slot in 0..1 + mesh.helpers {
             reg_write(shard, slot, SOFT_RESET, ALL_RISCV_RESET);
+            reg_read(shard, slot, SOFT_RESET);
         }
     }
+    platform::stop_idle();
 }
 
 // -------------------------------------------------------------------------------------------------------------------
@@ -1118,10 +1129,8 @@ pub fn sfpu_arecip(x: u32) -> u32 {
     sign
 }
 
-/// The packer's Dst value (its internal encoding) to BF16: NaN as infinity, nearest with ties away, denormals as zero.
-pub fn pack_dst_bf16(dst_internal: u32) -> u16 {
-    let h = dst_internal >> 16;
-    let mut value = (((h & 0x8000) | ((h & 255) << 7) | ((h >> 8) & 127)) << 16) | (dst_internal & 0xFFFF);
+/// The packer's Dst value (FP32 bits) to BF16: NaN as infinity, nearest with ties away, denormals as zero.
+pub fn pack_dst_bf16(mut value: u32) -> u16 {
     if is_nan(value) {
         value = (value & 0x8000_0000) | 0x7F80_0000;
     }
@@ -1131,9 +1140,7 @@ pub fn pack_dst_bf16(dst_internal: u32) -> u16 {
 
 /// A value as packed to BF16 from Dst (an SFPU result).
 pub fn pack_sfpu_bf16(value: u32) -> f32 {
-    let h = value >> 16;
-    let encoded = (((h & 0x8000) | ((h & 127) << 8) | ((h >> 7) & 255)) << 16) | (value & 0xFFFF);
-    bf16_to_fp32(pack_dst_bf16(encoded))
+    bf16_to_fp32(pack_dst_bf16(value))
 }
 
 /// The packer's FP32 L1 accumulation: the packed value added to the one in L1.
@@ -1418,17 +1425,6 @@ pub fn swiglu(gate: &[f32], up: &[f32], output: &mut [f32]) {
 // The device proxy's matvecs: the weights (SrcA) against a vector (SrcB) on the Matrix Unit, a block of 16 output rows
 // at a time, on tt_matvec.rs's MVMUL.
 
-/// Dst's internal encoding of an FP32 value (the high half's exponent below its mantissa) and back.
-fn dst_encode_fp32(x: u32) -> u32 {
-    let h = x >> 16;
-    (((h & 0x8000) | ((h & 127) << 8) | ((h >> 7) & 255)) << 16) | (x & 0xFFFF)
-}
-
-fn dst_decode_fp32(x: u32) -> u32 {
-    let h = x >> 16;
-    (((h & 0x8000) | ((h & 255) << 7) | ((h >> 8) & 127)) << 16) | (x & 0xFFFF)
-}
-
 /// A vector as SrcB takes it: each value BF16 (nearest even) as 19-bit Src data.
 fn matvec_b_values(input: &[f32], b_values: &mut [u32]) {
     for (b, &x) in b_values.iter_mut().zip(input) {
@@ -1436,9 +1432,9 @@ fn matvec_b_values(input: &[f32], b_values: &mut [u32]) {
     }
 }
 
-/// A block's 16 rows in Dst (FP32 bits): its two accumulation chains (Dst's encoding) added on the SFPU.
+/// A block's 16 rows in Dst (FP32 bits): its two accumulation chains added on the SFPU.
 fn matvec_block(chains: &[[u32; 16]; 2]) -> [u32; 16] {
-    core::array::from_fn(|row| sfpu_add(dst_decode_fp32(chains[0][row]), dst_decode_fp32(chains[1][row])))
+    core::array::from_fn(|row| sfpu_add(chains[0][row], chains[1][row]))
 }
 
 /// A BF16 matvec: `weight` holds rows / 16 blocks of columns / 16 tiles (columns / 16 a multiple of four), `input`
@@ -1489,7 +1485,7 @@ pub fn bf16_matvec(
         let dst = matvec_block(&chains);
         for i in 0..TILE {
             let row = block * TILE + i;
-            let value = pack_dst_bf16(dst_encode_fp32(dst[i]));
+            let value = pack_dst_bf16(dst[i]);
             output[row] = bf16_to_fp32(match bias {
                 Some(bias) => pack_l1_acc_bf16(bias[row], value),
                 None => value,
@@ -1510,7 +1506,7 @@ pub fn bfp8_matvec_bf16(strips: &[u8], bias: &[u16], input: &[f32], b_values: &m
         let dst = matvec_block(&chains);
         for i in 0..TILE {
             let row = block * TILE + i;
-            output[row] = pack_l1_acc_bf16(bias[row], pack_dst_bf16(dst_encode_fp32(dst[i])));
+            output[row] = pack_l1_acc_bf16(bias[row], pack_dst_bf16(dst[i]));
         }
     }
 }

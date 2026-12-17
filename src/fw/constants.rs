@@ -9,6 +9,13 @@
 // The ARC firmware writes its throttle state here on every Tensix, at any time; the image leaves it alone.
 pub const TT_L1_ARC_FW_SCRATCH_ADDR: u32 = 0x10;
 pub const TT_L1_ARC_FW_SCRATCH_SIZE: u32 = 0x10;
+// What BRISC's boot code stores to its tile's SOFT_RESET_0 once the TRISCs' reset PCs are set (the host writes it after
+// the image): 0x40000 on silicon, NCRISC held and the TRISCs parked; under ttsim, which doesn't model the park's power
+// and refuses a BRISC push to a running TRISC's thread, a firmware tile's TRISCs stay held (0x47000) and an idle
+// tile's BRISC holds itself (0x40800), so the simulator doesn't run it.
+pub const TT_BOOT_SOFT_RESET_ADDR: u32 = 8;
+// The image's boot code ends here: a tile no shard uses gets only the bytes below, its TRISCs parked.
+pub const TT_PARK_END: u32 = 0x80;
 // The control block and layer descriptors, above the matvec input (TT_MVMUL_B_L1_ADDR), which the firmware image
 // ends below.
 pub const TT_L1_SENTINEL_ADDR: u32 = 0x12000;
@@ -72,21 +79,21 @@ pub const TT_HELPER_RUNS_DEFAULT: u32 = 8;
 // (1 + helper) * TT_MAX_GLOBAL_SHARDS + the shard's), which take token groups of each expert pass: a helper's task
 // from its shard (prefill_partner_post: the sequence number, written last, then kind, layer descriptor, expert, rows,
 // the shard's down input group address, the shard's staging reference and the rows (row << 2 | rank)); on the shard,
-// each helper's last finished sequence number, the helper count and the helpers' coordinates. The host zeroes the task
-// and done words with the helper words.
+// each helper's last finished sequence number and the helpers' coordinates. The host zeroes the task and done words
+// with the helper words.
 pub const TT_L1_PREFILL_TASK_ADDR: u32 = 0x121D8;
 pub const TT_PREFILL_TASK_WORDS: u32 = 24;
-pub const TT_MAX_HELPERS: u32 = 15;
-// TT_MAX_HELPERS words
+// Helper tiles a shard (eight shards with 11 each: 96 tiles a chip, on one chip and on four).
+pub const TT_HELPERS: u32 = 11;
+// TT_HELPERS words
 pub const TT_L1_PREFILL_PARTNER_DONE_ADDR: u32 = TT_L1_PREFILL_TASK_ADDR + TT_PREFILL_TASK_WORDS * 4;
-pub const TT_L1_HELPER_COUNT_ADDR: u32 = TT_L1_PREFILL_PARTNER_DONE_ADDR + TT_MAX_HELPERS * 4;
-pub const TT_L1_HELPER_COORD_ADDR: u32 = TT_L1_HELPER_COUNT_ADDR + 4; // TT_MAX_HELPERS words
+pub const TT_L1_HELPER_COORD_ADDR: u32 = TT_L1_PREFILL_PARTNER_DONE_ADDR + TT_HELPERS * 4; // TT_HELPERS words
 // A shard's group passes each weight strip of a pass all of its tiles compute along a chain (shard, helper 0, helper
 // 1, ...): on every tile its neighbours' coordinates (0: none), then counts of the chained strips so far, each written
 // by a neighbour: those that arrived here (by the tile before) and those the tile after has consumed, then (16 bytes
 // on, as a NoC write's source and destination must be aligned alike) the words this tile writes them from. The host
 // zeroes the counts.
-pub const TT_L1_CHAIN_UP_ADDR: u32 = TT_L1_HELPER_COORD_ADDR + TT_MAX_HELPERS * 4;
+pub const TT_L1_CHAIN_UP_ADDR: u32 = TT_L1_HELPER_COORD_ADDR + TT_HELPERS * 4;
 pub const TT_L1_CHAIN_DOWN_ADDR: u32 = TT_L1_CHAIN_UP_ADDR + 4;
 pub const TT_L1_CHAIN_ARRIVED_ADDR: u32 = TT_L1_CHAIN_DOWN_ADDR + 4;
 pub const TT_L1_CHAIN_CONSUMED_ADDR: u32 = TT_L1_CHAIN_ARRIVED_ADDR + 4;
@@ -164,6 +171,10 @@ pub const TT_ATTENTION_SPANS_MAX: u32 = 8;
 // A batch splits a quarter into S spans only when it holds S x S times this many runs of 64 positions
 // (tt_attention_spans): the spans' combines cost more than their saved K/V reads below that.
 pub const TT_ATTENTION_SPAN_RUNS: u32 = 16;
+// A prefill batch's full-attention pass runs on at most this many of the shard's group of tiles: each token group reads
+// its quarter's whole K and V, and past this many tiles the extra groups' reads cost more than the split of the tokens
+// saves.
+pub const TT_ATTENTION_PASS_TILES_MAX: u32 = 8;
 pub const TT_ATTENTION_SAVE_SLOTS: u32 = (TT_KV_MAX_PIECES + 1) * TT_MVMUL_ROWS_MAX;
 pub const TT_ATTENTION_ROWS_MAX: u32 = TT_MVMUL_ROWS_MAX * TT_GPT_OSS_QUERY_GROUP;
 pub const TT_ATTENTION_QUERY_F32_L1_ADDR: u32 = 0x88000;
@@ -247,10 +258,9 @@ pub const TT_PREFILL_PASS_STAGE_L1_ADDR: u32 = 0xCC000;
 pub const TT_PREFILL_ROUTE_BYTES: u32 = 32;
 pub const TT_PREFILL_ROUTES_L1_ADDR: u32 = TT_L1_BYTES - TT_PREFILL_MAX_TOKENS * TT_PREFILL_ROUTE_BYTES;
 pub const TT_PREFILL_ORDER_L1_ADDR: u32 = TT_PREFILL_ROUTES_L1_ADDR - TT_PREFILL_MAX_TOKENS * 4 * 4;
-pub const TT_PREFILL_EXPERT_END_L1_ADDR: u32 = TT_PREFILL_ORDER_L1_ADDR - TT_GPT_OSS_MAX_EXPERTS * 4;
 // An expert pass matvec's bias blocks, read once from the tile holding the bias tensor (each output's then from here).
 pub const TT_PREFILL_BIAS_STAGE_BYTES: u32 = 1024;
-pub const TT_PREFILL_BIAS_STAGE_L1_ADDR: u32 = TT_PREFILL_EXPERT_END_L1_ADDR - TT_PREFILL_BIAS_STAGE_BYTES;
+pub const TT_PREFILL_BIAS_STAGE_L1_ADDR: u32 = TT_PREFILL_ORDER_L1_ADDR - TT_PREFILL_BIAS_STAGE_BYTES;
 pub const TT_PREFILL_GROUP_BYTES: u32 = TT_GPT_OSS_QUERY_WIDTH * TT_MVMUL_GROUP_ROW_BYTES / TT_MVMUL_TILE_DIM;
 pub const TT_PREFILL_DIM_GROUP_BYTES: u32 = TT_GPT_OSS_DIM * TT_MVMUL_GROUP_ROW_BYTES / TT_MVMUL_TILE_DIM;
 pub const TT_RMS_PARTIALS: u32 = 64;

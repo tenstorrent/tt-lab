@@ -10,8 +10,8 @@ line by line.
 
 | Model | Chips | Tiles |
 |---|---|---|
-| gpt-oss-20b | one Blackhole (`--chips 1`) | 64: 8 workers with 7 helpers each |
-| gpt-oss-20b or -120b | four Blackhole (`--chips 4`) | 64 a chip: 8 workers with 7 helpers each |
+| gpt-oss-20b | one Blackhole (`--chips 1`) | 96: 8 workers with 11 helpers each |
+| gpt-oss-20b or -120b | four Blackhole (`--chips 4`) | 96 a chip: 8 workers with 11 helpers each |
 
 Attention, the expert matvecs, norms and activations all run on the Tensix tiles; four-chip runs
 exchange activations over PCIe peer-to-peer, not through the host. The host tokenizes, samples, and
@@ -98,7 +98,9 @@ single-threaded and slow.
 `--device` takes the first one or four `/dev/tenstorrent` devices and needs them idle and to
 itself: it resets their RISCs and overwrites their memory. The KMD must support exclusive opens,
 `PIN_PAGES` and, for four chips, `MAP_PEER_BAR`; host DMA needs a translating IOMMU (or physically
-contiguous pages), and four chips need working PCIe peer-to-peer between them.
+contiguous pages), and four chips need working PCIe peer-to-peer between them. If a run leaves
+a chip in a bad state, `_out/bh-reset reset` resets its Tensix tiles in under a second, much
+faster than `tt-smi -r` ([docs/tools.md](docs/tools.md)).
 
 To keep tt-lab off a Tensix column you don't trust, set `TTLAB_EXTRA_HARVEST` to comma-separated
 `DEVICE:COLUMN` pairs: DEVICE is the `/dev/tenstorrent` index (with `--sim`, the simulator's chip
@@ -138,6 +140,10 @@ come back as `tool_calls` (Chat Completions) or `tool_use` blocks (Messages), an
 back in the next request, which continues from the held context. `serve --fake` answers with a
 fixed reply and needs no model; `--stdio` serves one connection on stdin and stdout.
 
+After 2 seconds with no request waiting, serve rests the chips (firmware stopped, lowest power, the context
+kept) until the next request: about 108 W less per chip at the card's input, or about 430 W saved across a QB2's
+four chips.
+
 opencode takes it as a provider in `~/.config/opencode/opencode.json`, run with
 `--model ttlab/gpt-oss`; its tools work, and `limit.context` (serve's `--context`) has it compact
 the conversation before it outgrows the context:
@@ -166,7 +172,7 @@ _out/tt-lab run --hf ~/models/gpt-oss-120b-hf --device --chips 4 -p "Hi" -n 5 --
 
 `--sim PATH` runs the same firmware on [ttsim](https://github.com/tenstorrent/ttsim) instead of
 silicon: `libttsim.so` from its `release_bh` build for one chip, `release_bh_x4` for four. This
-tree is tested with ttsim v1.18.0.
+tree is tested with ttsim v1.19.0.
 
 ```sh
 _out/tt-lab run --hf ~/models/gpt-oss-20b-hf --sim ~/ttsim/src/_out/release_bh/libttsim.so \
@@ -198,25 +204,25 @@ _out/tt-lab run --hf ~/models/gpt-oss-MODEL-hf --device --chips N -p PROMPT -n 1
 
 | Model | Chips | Prefill, 1K | 8K | 32K | 128K |
 |---|---:|---:|---:|---:|---:|
-| gpt-oss-20b | 1 | 1,822 | 1,662 | 1,207 | 574 |
-| gpt-oss-20b | 4 | 3,138 | 3,019 | 2,538 | 1,599 |
-| gpt-oss-120b | 4 | 1,845 | 1,887 | 1,612 | 1,036 |
+| gpt-oss-20b | 1 | 2,456 | 2,174 | 1,458 | 626 |
+| gpt-oss-20b | 4 | 3,524 | 3,390 | 2,797 | 1,697 |
+| gpt-oss-120b | 4 | 2,008 | 2,077 | 1,750 | 1,090 |
 
 | Model | Chips | Decode, short | at 1K | at 8K | at 32K | at 128K |
 |---|---:|---:|---:|---:|---:|---:|
-| gpt-oss-20b | 1 | 95.6 | 93.7 | 83.5 | 61.0 | 29.1 |
-| gpt-oss-20b | 4 | 298.4 | 290.9 | 277.2 | 241.4 | 156.5 |
-| gpt-oss-120b | 4 | 210.6 | 205.8 | 195.6 | 168.7 | 107.6 |
+| gpt-oss-20b | 1 | 95.5 | 93.6 | 83.4 | 60.9 | 29.1 |
+| gpt-oss-20b | 4 | 299.6 | 291.9 | 278.3 | 242.2 | 156.8 |
+| gpt-oss-120b | 4 | 210.8 | 205.9 | 195.8 | 168.9 | 107.7 |
 
 Each 1K and 8K figure is what `run` prints, the median of three runs that agree within 0.2%: wall
 clock with the host's work included, one sequence, greedy. The prompts are real text: 1,013 tokens
 of English prose and 8,169 of C++ source, the Harmony wrapper included. "Decode at 1K" and "at 8K"
 are the 127 tokens that follow those prompts; "short" is the reply to `Hi` (37 tokens for 20b, 102
-for 120b). Loading the weights, not counted above, takes about 11 s for 20b and 65 s for 120b.
+for 120b). Loading the weights, not counted above, takes about 8 s for 20b and 45 s for 120b.
 
 The 32K and 128K prompts (32,640 and 130,900 tokens: the C++ source repeated) don't fit on a
 command line, so those figures come from `serve --context 131072`, one sequence each: prefill timed
-as `run` times it, decode without the host's argmax (at 8K the two agree within 0.6%). The
+as `run` times it, decode without the host's argmax (at 8K the two agree within 0.7%). The
 four-chip 128K figures are from a cool start (every chip at or below 55 C). This system's chips
 can throttle as they warm (the hottest dropping from about 850 to 735 mV), which lowers long runs'
 figures, decode most.
@@ -237,9 +243,9 @@ the prompts, with 95% intervals. Silicon returned the proxy's logits bit for bit
 
 | Model | Chips | Positions | KL | Top-1 | Top-5 | Routing |
 |---|---|---|---|---|---|---|
-| 20b | 1 | 6,144 | 0.00093 [0.00073, 0.00120] | 98.8% | 98.0% | 96.5% |
-| 20b | 4 | 6,144 | 0.00091 [0.00071, 0.00123] | 98.9% | 98.1% | 96.6% |
-| 120b | 4 | 3,072 | 0.00185 [0.00145, 0.00227] | 98.3% | 97.6% | 93.5% |
+| 20b | 1 | 6,144 | 0.00091 [0.00072, 0.00113] | 98.8% | 98.1% | 96.6% |
+| 20b | 4 | 6,144 | 0.00092 [0.00072, 0.00113] | 98.9% | 98.0% | 96.5% |
+| 120b | 4 | 3,072 | 0.00183 [0.00142, 0.00216] | 98.2% | 97.6% | 93.4% |
 
 Nothing the chip computes is taken on faith: `--check` holds it bit for bit to a host model of the
 same arithmetic and to a simulator you can read and rebuild yourself.

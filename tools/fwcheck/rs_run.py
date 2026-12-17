@@ -37,14 +37,13 @@ def drive(v):
     return v
 
 
-def show(v, ty):
-    rc = _ck.rs_compile
+def show(v):
     if isinstance(v, bool) or not isinstance(v, int):
         return f'<not an integer: {v!r}>'
     return str(v)
 
 
-def run(src_text, entries, features=()):
+def run(src_text, entries, features=(), overflow_checks=False):
     rc, rt, rp = _ck.rs_compile, _ck.rs_rt, _ck.rs_parse
     out = {}
     try:
@@ -56,7 +55,7 @@ def run(src_text, entries, features=()):
     for entry in entries:
         sites = []
         try:
-            c = rc.Compiler(crate, sites)
+            c = rc.Compiler(crate, sites, overflow_checks=overflow_checks)
             c.env.update(rt.names())
             c.env.update({'UNK': rc.UNK, 'NONE': rc.NONE, 'Opt': rc.Opt, 'LRef': rc.LRef,
                           'PlaceRef': rc.PlaceRef, 'EnumVal': rc.EnumVal, 'cp': rc.cp, 'Slice': rc.Slice})
@@ -75,7 +74,7 @@ def run(src_text, entries, features=()):
             continue
         try:
             v = drive(f(None))
-            out[entry] = ('ok', show(v, None))
+            out[entry] = ('ok', show(v))
         except rt.FirmwareError as x:
             out[entry] = ('panic', f'{x}')
         except (rt.MatchError, ZeroDivisionError, IndexError, AssertionError, getattr(rt, "DivOverflow", ZeroDivisionError)) as x:

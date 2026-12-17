@@ -525,28 +525,25 @@ class Engine:
             return None
         if kind == 'tensix_raw':
             # A raw unpack: from the base address to the end of the smallest L1-map buffer holding it (its stage's
-            # own; its addresses past the base come from counters the replay doesn't follow), from issue until a wait
-            # on the unit's condition.
-            _, unit, base, write, cond, site = op
+            # own; its addresses past the base come from counters the replay doesn't follow); a pack: the bytes it
+            # writes (Tile.pacr). Each from issue until a wait on the unit's condition.
+            _, unit, base, write, cond, site, *size = op
             held = self.held[p]
             if held is not None and unit in held[0]:
                 # Behind a STALLWAIT on earlier work (in-order issue): a wait that covers this unit covers that work.
                 for entry in held[1]:
                     entry[1] |= cond
             if write:
-                # A raw pack's destination rows come from the packer's counters and row stride, which the replay
-                # doesn't follow, and its buffer is often a shared one others write beside it (a token group's
-                # slices): no footprint, short of those counters.
-                return None
-            spans = [(b - a, b) for a, b in self.mesh.buffers if a <= base < b]
-            if not spans:
-                raise CheckError(f'{self.where(site)}: a raw {"pack" if write else "unpack"} from {base:#x}, outside '
-                                 'the L1 map')
-            size = min(spans)[1] - base
-            for entry in self.raw_pending[p]:
-                a = entry[0]
-                if entry[2] == (base, size, write, cond) and a.where[1] == site:
-                    return None  # the same footprint, still in flight from the same instruction: nothing new
+                size = size[0]  # a pack's: the rows it writes, where the packer's counters put them (Tile.pacr)
+            else:
+                spans = [(b - a, b) for a, b in self.mesh.buffers if a <= base < b]
+                if not spans:
+                    raise CheckError(f'{self.where(site)}: a raw unpack from {base:#x}, outside the L1 map')
+                size = min(spans)[1] - base
+                for entry in self.raw_pending[p]:
+                    a = entry[0]
+                    if entry[2] == (base, size, write, cond) and a.where[1] == site:
+                        return None  # the same footprint, still in flight from the same instruction: nothing new
             a = self.tensix_footprint(p, tile, base, size, write, site, 2)
             if a is not None:
                 self.raw_pending[p].append([a, cond, (base, size, write, cond)])
@@ -884,6 +881,10 @@ class Tile:
         self.regs = {}
         self.undrained = {}
         self.bases = {}  # L1 base register -> address, as tensix::set_base wrote it (None: not known)
+        # What a pack's L1 destination is computed from (pacr; None: not known): the output format's bytes a datum,
+        # the destination Y and Z strides (config words, zero at reset) and counters, and where an unfinished pack
+        # (Last clear) continues.
+        self.packer = {'esize': None, 'ystride': 0, 'zstride': 0, 'y': 0, 'z': 0, 'next': None}
         self.l0 = {}
         self.epoch_clock = (0,) * len(mesh.names)
         self.spin_reads = []
@@ -973,10 +974,102 @@ class Tile:
             yield
 
     def cfg(self, reg, value, site):
-        """A config word: an L1 base register (RAW_UNITS) is followed, in 16-byte units less one."""
+        """A config word: an L1 base register (RAW_UNITS) is followed, in 16-byte units less one, and the packer's
+        destination strides (PACK_STRIDES)."""
         if reg in self.bases or any(reg == unit[0] for unit in RAW_UNITS.values()):
             self.bases[reg] = None if isinstance(value, Unk) else ((value + 1) * 16) & M32
+        for fact, (sreg, of) in zip(('ystride', 'zstride'), PACK_STRIDES):
+            if reg == sreg:
+                self.packer[fact] = None if isinstance(value, Unk) else of(value)
         return None
+
+    def pack_format(self, fp32):
+        """The packer's output format: FP32 (4 bytes a datum) or BF16 (2)."""
+        self.packer['esize'] = None if isinstance(fp32, Unk) else 4 if fp32 else 2
+
+    def packer_after(self, effect):
+        """A trusted-layer function's effect on the packer (Compiler.packer_effects): it leaves the destination
+        counters at zero and its packs ended."""
+        for fact, value in effect.items():
+            if fact == 'counters':
+                self.packer.update(y=0, z=0, next=None)
+            else:
+                self.packer[fact] = value
+
+    def tensix_word(self, name, word, site):
+        """A pack or a write of the packer's counters outside the trusted layer (the host model's TENSIX_WORD reads
+        its fields): ('y' | 'z', value) sets a destination counter, ('z+', n) steps Z, ('pacr', addr_mod,
+        read interfaces, last) packs, ('refuse', why) is a form the replay doesn't follow."""
+        for op in TENSIX_WORD(name, word):
+            if op[0] == 'refuse':
+                raise CheckError(f'{self.mesh.sites[site]}: {op[1]}')
+            if op[0] == 'pacr':
+                yield from self.pacr(*op[1:], site)
+            elif op[0] == 'z+':
+                z = self.packer['z']
+                self.packer['z'] = None if z is None or isinstance(op[1], Unk) else z + op[1]
+            else:
+                self.packer[op[0]] = None if isinstance(op[1], Unk) else op[1]
+
+    def pacr(self, addr_mod, intfs, last, site):
+        """A PACR: its footprint (place), from issue until a wait for the packer."""
+        addr, size = self.place(addr_mod, intfs, last, site)
+        yield ('tensix_raw', 'pack', addr, True, RAW_UNITS['pack'][1], site, size)
+
+    def place(self, addr_mod, intfs, last, site):
+        """Where a PACR writes: `intfs` Dst rows (read interfaces) of PACK_ROW_DATUMS datums each, from the packer's
+        base plus Y * Ystride + Z * Zstride (to 16 bytes) when it starts a tile, else where the previous one stopped;
+        Last ends the tile. Its AddrMod then steps Y (PACK_YDST_INCR)."""
+        pk = self.packer
+        where = self.mesh.sites[site]
+        if pk['esize'] is None:
+            raise CheckError(f'{where}: a pack whose output format the checker doesn\'t know (pack_config or '
+                             'setup_f32_sfpu in this code, after any job that changes it)')
+        if pk['next'] is None:
+            base = self.bases.get(RAW_UNITS['pack'][0])
+            if base is None:
+                raise CheckError(f'{where}: a pack with no base address the checker knows (set it with set_base in '
+                                 'this code, after any typed job)')
+            offset = 0
+            for stride, count, what in (('ystride', 'y', 'Y'), ('zstride', 'z', 'Z')):
+                if pk[stride] is None:
+                    raise CheckError(f'{where}: a pack whose destination {what} stride the checker doesn\'t know')
+                if pk[stride]:
+                    if pk[count] is None:
+                        raise CheckError(f'{where}: a pack whose destination {what} counter the checker doesn\'t know')
+                    offset += pk[stride] * pk[count]
+            addr = (base + (offset & ~15)) & M32
+        else:
+            addr = pk['next']
+        size = intfs * PACK_ROW_DATUMS * pk['esize']
+        pk['next'] = None if last else addr + size
+        step = PACK_YDST_INCR.get(addr_mod, 0)
+        if step and pk['y'] is not None:
+            pk['y'] += step
+        return addr, size
+
+    def pack_row_groups(self, groups, wait, site):
+        """tensix::pack_row_groups: groups - 1 PACRs of four rows with AddrMod 1, then one with AddrMod 2 and Last
+        (one tile: one footprint, each PACR continuing where the last stopped); then, if `wait`, a wait for the
+        packer."""
+        if isinstance(groups, Unk):
+            raise CheckError(f'{self.mesh.sites[site]}: pack_row_groups of a count the checker doesn\'t know')
+        addr, size = self.place(1, 4, False, site) if groups > 1 else self.place(2, 4, True, site)
+        for g in range(2, groups + 1):
+            size += self.place(1 if g < groups else 2, 4, g == groups, site)[1]
+        yield ('tensix_raw', 'pack', addr, True, RAW_UNITS['pack'][1], site, size)
+        if wait:
+            yield ('tensix_wait', WAIT_PACK, site)
+
+    def pack_rows(self, n, site):
+        """TileJob::pack_rows: one PACR of `n` rows, AddrMod 2, Last."""
+        yield from self.pacr(2, n, True, site)
+
+    def pack_rows_strided(self, n, site):
+        """TileJob::pack_rows_strided: destination Y to 0, then `n` one-row PACRs with AddrMod 3 and Last."""
+        self.packer['y'] = 0
+        for _ in range(n):
+            yield from self.pacr(3, 1, True, site)
 
     def set_pack_base(self, addr, site):
         self.bases[RAW_UNITS['pack'][0]] = None if isinstance(addr, Unk) else addr
@@ -995,7 +1088,7 @@ class Tile:
             yield ('tensix_stall', units, cond, site)
 
     def tensix_raw(self, unit, site):
-        """A raw unpack or pack (`tti!` outside the trusted layer) on `unit`, from its base register."""
+        """A raw unpack (`tti!` outside the trusted layer) on `unit`, from its base register."""
         reg, cond, write = RAW_UNITS[unit]
         base = self.bases.get(reg)
         if base is None:

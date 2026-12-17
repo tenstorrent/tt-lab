@@ -44,6 +44,55 @@ import rs_rt  # noqa: E402
 from engine import M32, CheckError, Engine, Tile  # noqa: E402
 from rs_compile import UNK, LRef, Refusal, Unk  # noqa: E402
 
+# The packer as the trusted layer drives it: each function the replay models (the engine's Tile: pack_format, pacr
+# and what calls it). pack_config and setup_f32_sfpu set the output format; pack_row_groups and TileJob's packs write
+# from the packer's base and counters as a raw pack does; TileJob::pack_at sets the base. tensix.rs's other functions
+# only leave what they change (Compiler.packer_effects).
+PACK_SETTERS = {'crate::tensix::pack_config': 'pack_format', 'crate::tensix::setup_f32_sfpu': 'pack_format_f32_sfpu',
+                'crate::tensix::pack_row_groups': 'pack_row_groups', 'crate::tensix::TileJob::pack_at': 'pack_at',
+                'crate::tensix::TileJob::pack_rows': 'pack_rows',
+                'crate::tensix::TileJob::pack_rows_strided': 'pack_rows_strided'}
+# The packer's destination strides: config words 14 (Y stride in its high half; its low half, the X stride, is
+# unsupported) and 15 (Z stride in its low half; its high half, the W stride, unsupported). A value with the
+# unsupported half set isn't followed: the next pack that needs it is refused.
+PACK_STRIDES = ((14, lambda v: v >> 16 if v & 0xFFFF == 0 else None),
+                (15, lambda v: v & 0xFFFF if v >> 16 == 0 else None))
+
+
+def tensix_word(name, w):
+    """What a Tensix word outside the trusted layer does to the packer (engine Tile.tensix_word): a PACR's AddrMod,
+    read interfaces (ReadIntfSel 0: all four) and Last; a write of the packer's channel 1 (destination) Y or Z, or a Z
+    step. Channel 0 (Dst) and the unpackers' counters are no matter; the packer's X bounds and W are refused (every
+    pack's row size, and a counter the trusted layer keeps zero)."""
+    if name == 'Pacr':
+        if isinstance(w.rows, Unk) or isinstance(w.addr_mod, Unk):
+            return [('refuse', 'a PACR whose fields the checker can\'t read')]
+        return [('pacr', w.addr_mod, 4 if w.rows == 0 else bin(w.rows).count('1'), bool(w.last))]
+    if isinstance(w.adcs, Unk):
+        return [('refuse', f'{name} on ADCs the checker can\'t read')]
+    if not w.adcs & ADC_PACK:
+        return []
+    if name == 'SetAdc':
+        if w.channel.name == 'Ch0':
+            return []
+        if w.dim.name in ('Y', 'Z'):
+            return [(w.dim.name.lower(), w.value)]
+        return [('refuse', f'SetAdc of the packer\'s destination {w.dim.name} outside the trusted layer')]
+    if name == 'SetAdcXy':
+        if isinstance(w.set, Unk) or w.set & CH1_X:
+            return [('refuse', 'SetAdcXy of the packer\'s destination X outside the trusted layer')]
+        return [('y', w.ch1_y)] if w.set & CH1_Y else []
+    if name == 'SetAdcZw':
+        if isinstance(w.set, Unk) or w.set & CH1_W and w.ch1_w != 0:
+            return [('refuse', 'SetAdcZw of the packer\'s destination W outside the trusted layer')]
+        return [('z', w.ch1_z)] if w.set & CH1_Z else []
+    if name == 'IncAdcZw':
+        if w.ch1_w != 0:
+            return [('refuse', 'IncAdcZw of the packer\'s destination W outside the trusted layer')]
+        return [('z+', w.ch1_z)] if w.ch1_z != 0 else []
+    return [('refuse', f'{name} of the packer\'s X bounds outside the trusted layer (every pack\'s row size)')]
+
+
 # The firmware's trusted layer (hw.rs and tensix.rs: their functions are the checker's primitives): what each function
 # is to the replay, the encoder and SFPU modules, the Tensix-word macros, and what a Tensix function may call (Tensix
 # words and config, and the drop bomb).
@@ -57,7 +106,7 @@ rs_compile.trusted_layer(
         'crate::hw::stop': 'stop', 'crate::hw::div': 'div', 'crate::hw::rem': 'rem', 'crate::hw::swizzle': 'pure',
         'crate::hw::at': 'at', 'crate::hw::wait_reached': 'wait_reached', 'crate::hw::wait_equal': 'wait_equal',
         'crate::tensix::wait': 'tensix_wait_mask', 'crate::tensix::set_base': 'set_base',
-        'crate::tensix::set_base_pipelined': 'set_base', 'crate::tensix::pack_row_groups': 'tensix_wait_if',
+        'crate::tensix::set_base_pipelined': 'set_base',
         'crate::tensix::set_pack_output_base_pipelined': 'set_pack_base',
         'crate::tensix::Queued::wait': 'tensix_wait', 'crate::tensix::Queued::wait_fenced': 'tensix_wait_fence',
         # The typed jobs' footprints: an unpack reads its view, a pack writes its view, until the work is waited.
@@ -77,23 +126,27 @@ rs_compile.trusted_layer(
         'crate::tensix::Matvec::token_groups': 'token_groups', 'crate::tensix::TokenGroups::block': 'groups_block',
         'crate::hw::rd32_at': 'rd32_at', 'crate::hw::wr32_at': 'wr32_at', 'crate::hw::rd16_at': 'rd16_at',
         'crate::hw::Rows::new': 'rows_new', 'crate::hw::Rows::push': 'rows_push', 'crate::hw::Rows::fill': 'rows_fill',
+        **PACK_SETTERS,
         **{f'crate::hw::{name}': 'float' for name in ('fma', 'fnmsub', 'to_i32_rtne', 'bf16_to_f32', 'exp_approx',
                                                       'recip_approx', 'rsqrt_approx')},
     },
     modules={'crate::isa': 'encoder', 'crate::sfpu': 'tensix_body'},
     macros={'tti': 'tensix', 'set_addr_mod': 'tensix', 'set_pack_addr_mod': 'tensix', 'unroll8': 'unroll8'},
     tensix_calls={'push', 'cfg', 'forget', 'unwaited_tensix_work'},
-    raw_l1={'Unpacr': {'field': 'unpacker', 'A': 'unpack0', 'B': 'unpack1', '0': 'unpack0', '1': 'unpack1'},
-            'Pacr': {'ALL': 'pack'}},
-    raw_l1_refused={'UnpacrFields', 'PacrFields', 'Replay'}, raw_stall='StallWait')
+    raw_l1={'Unpacr': {'field': 'unpacker', 'A': 'unpack0', 'B': 'unpack1', '0': 'unpack0', '1': 'unpack1'}},
+    raw_l1_refused={'UnpacrFields', 'PacrFields', 'Replay'}, raw_stall='StallWait',
+    pack_words={'Pacr', 'SetAdc', 'SetAdcXy', 'SetAdcZw', 'IncAdcZw', 'SetAdcXx'}, pack_setters=PACK_SETTERS,
+    pack_strides=PACK_STRIDES)
 
 # The host's side (src/host, the device protocol main.rs calls): its trusted layer, platform.rs's primitives, as the
 # host participant's (HostPort), and the wait for a command's end (tt_backend::wait_done), which HostPort models as one
 # wait. A fence after a store and one before a load both keep the CPU from passing earlier stores; the one after a
-# load orders reads of host memory, which main.rs does.
+# load orders reads of host memory, which main.rs does. The idle tiles' start and stop touch no tile the protocol uses.
+# The host is silicon's (silicon(): only the soft reset value the boot code loads differs under ttsim).
 HOST_PRIMITIVES = {'l1_store': 'host_store', 'l1_load': 'host_load', 'l1_store_bytes': 'host_store_bytes',
                    'reg_store': 'host_store_reg', 'reg_load': 'host_load_reg', 'fence_after_store': 'host_fence',
-                   'fence_before_load': 'host_fence', 'fence_after_load': 'nop', 'now_ns': 'host_now'}
+                   'fence_before_load': 'host_fence', 'fence_after_load': 'nop', 'now_ns': 'host_now',
+                   'start_idle': 'nop', 'stop_idle': 'nop', 'silicon': 'host_silicon'}
 rs_compile.trusted_layer(
     files={'platform.rs'},
     fns={**{f'crate::platform::{name}': kind for name, kind in HOST_PRIMITIVES.items()},
@@ -121,6 +174,37 @@ HOST_LOGITS = 7
 HOST_EMBEDDING = 8
 FAR = 0x100  # chip c's tile windows over PCIe: (FAR + c) << 32, then (L1, registers) window pairs in local shard order
 WINDOW_BYTES = 2 << 20
+
+
+def pack_init_facts(fw):
+    """From Tensix::init (lib.rs's hw_init runs it once, and no job changes them): every pack's row of datums
+    (the packer's X bounds, x_end - x_start + 1), PACK_ROW_DATUMS, and the destination Y step of each pack AddrMod,
+    PACK_YDST_INCR."""
+    init = fw.crate.fns['crate::tensix::Tensix::init']
+    found = {'datums': [], 'incr': {}}
+
+    def field(words, name):
+        i = words.index(name) if name in words else -1
+        return int(words[i + 2].replace('_', ''), 0) if i >= 0 and words[i + 1] == ':' else 0
+
+    def visit(n):
+        if isinstance(n, rs_parse.Node):
+            if n.kind == 'macro':
+                words = [t[1] for t in n.tokens[1:-1]]
+                if n.segs[-1] == 'set_pack_addr_mod':
+                    found['incr'][int(words[0])] = field(words, 'ydst_incr')
+                elif words[:1] == ['SetAdcXx'] and 'ADC_PACK' in words:
+                    found['datums'].append(field(words, 'x_end') - field(words, 'x_start') + 1)
+            for v in n.f.values():
+                visit(v)
+        elif isinstance(n, (list, tuple)):
+            for x in n:
+                visit(x)
+
+    visit(init.node.body)
+    if len(found['datums']) != 1 or not found['incr']:
+        raise CheckError('Tensix::init: the packer\'s X bounds (one SetAdcXx) and AddrMods not found')
+    return dict(PACK_ROW_DATUMS=found['datums'][0], PACK_YDST_INCR={k: v for k, v in found['incr'].items() if v})
 
 
 def load_facts(fw):
@@ -161,8 +245,8 @@ def load_facts(fw):
         CMD_BUF_OFFSET=noc['CMD_BUF_OFFSET'], FIFOS_EMPTY=noc['FIFOS_EMPTY'], PCIE_COORD=noc['PCIE_COORD'],
         CTRL_RD=noc['CTRL_RD_NONPOSTED'], CTRL_WR=noc['CTRL_WR_NONPOSTED'], CTRL_AT=noc['CTRL_AT_POSTED'],
         # A raw unpack or pack (tti! outside tensix.rs): its unit's L1 base register (tensix::Base), the STALLWAIT
-        # conditions whose wait completes its L1 accesses, and whether it writes (a pack: its base must be known, its
-        # footprint isn't modeled). Unpacker 0: C1. Unpacker 1: C2
+        # conditions whose wait completes its L1 accesses, and whether it writes (a pack: its rows where the
+        # packer's base and counters put them, Tile.pacr). Unpacker 0: C1. Unpacker 1: C2
         # (the firmware names no constant for it), or the Matrix Unit (C4): unpacker 1 only fills SrcB, which only
         # the Matrix Unit consumes, and no math instruction finishes before the unpack that filled its SrcB bank
         # (this firmware follows every unpacker 1 unpack with the matrix work that reads it). The packer: C3.
@@ -171,7 +255,12 @@ def load_facts(fw):
                    'pack': (base('Pack'), const('tensix::WAIT_PACK'), True)},
         # A raw STALLWAIT: the raw units its stall bits hold, and its wait bits' values by name (others order nothing).
         STALL_UNITS={'STALL_PACK': ('pack',), 'STALL_UNPACK': ('unpack0', 'unpack1')},
-        WAIT_BITS={name: const('tensix::' + name) for name in ('WAIT_UNPACK0', 'WAIT_PACK', 'WAIT_FPU', 'WAIT_SFPU')})
+        WAIT_BITS={name: const('tensix::' + name) for name in ('WAIT_UNPACK0', 'WAIT_PACK', 'WAIT_FPU', 'WAIT_SFPU')},
+        # The packer (Tile.pacr, tensix_word): its counters' and ADCs' bits, its strides' config words, and what
+        # Tensix::init sets once for every pack (pack_init_facts).
+        ADC_PACK=const('isa::ADC_PACK'), CH1_X=const('isa::CH1_X'), CH1_Y=const('isa::CH1_Y'),
+        CH1_Z=const('isa::CH1_Z'), CH1_W=const('isa::CH1_W'), PACK_STRIDES=PACK_STRIDES, TENSIX_WORD=tensix_word,
+        **pack_init_facts(fw))
     engine.set_facts(**facts)
     globals().update(facts)
 
@@ -185,21 +274,21 @@ IMAGES = {'20b_1chip': ((), 8, 32), '20b_4chips': (('shards32',), 32, 32), '120b
 # run_command), and the data oracle.
 
 class Mesh:
-    def __init__(self, fw, image, helpers, commands, layers=2, routing='spread', context=1024, helper_runs=1):
+    def __init__(self, fw, image, commands, layers=2, routing='spread', context=1024, helper_runs=1):
         features, shards, experts = IMAGES[image]
         self.fw = fw
         self.K = fw.K
         self.shards, self.peers, self.experts = shards, min(shards, 8), experts
         self.chips = shards // self.peers
-        self.helpers = helpers
+        self.helpers = fw.K['TT_HELPERS']
         self.commands = list(commands)
         self.layers = layers
         self.routing = routing
         self.context = context
         self.helper_runs = helper_runs
-        self.host = shards * (1 + helpers)
+        self.host = shards * (1 + self.helpers)
         self.names = [f'shard {p}' for p in range(shards)]
-        self.names += [f'helper {h} of shard {s}' for h in range(helpers) for s in range(shards)]
+        self.names += [f'helper {h} of shard {s}' for h in range(self.helpers) for s in range(shards)]
         self.names.append('host')
         self.sites = fw.sites
         self.l1_map = fw.l1_map
@@ -289,7 +378,7 @@ class Mesh:
                            helper_runs=self.helper_runs, rows=list(ROWS), channel_coords=list(CHANNEL_COORDS),
                            shard_channels=list(SHARD_CHANNELS), shard_endpoints=list(SHARD_ENDPOINTS),
                            worker_columns=[WORKER_COLUMN] * 4,
-                           helper_columns=[HELPER_COLUMNS + [0] * (K['TT_MAX_HELPERS'] - len(HELPER_COLUMNS))] * 4,
+                           helper_columns=[HELPER_COLUMNS] * 4,
                            peer_bars=[[(FAR + c) << 32 for c in range(4)] for _ in range(4)])
         host.boot(host.call('tt_backend::configure_mesh', HostPort(self), mesh), self)
         host.boot(host.call('tt_backend::write_descriptors', HostPort(self), mesh, self.layer_refs()), self)
@@ -305,7 +394,7 @@ class Mesh:
         # The image's bytes aren't modeled; its start zeroes the control words and counters (the replay's own starting
         # values for them too) and lets the tiles go.
         image = [0] * (K['TT_L1_ARC_FW_SCRATCH_ADDR'] + K['TT_L1_ARC_FW_SCRATCH_SIZE'] + 16)
-        host.boot(host.call('tt_backend::start_firmware', HostPort(self), mesh, image), self)
+        host.boot(host.call('tt_backend::start_firmware', HostPort(self), mesh, image, False), self)
 
     def weight(self, offset, stripes=None):
         """A weight in each chip's weights channel at `offset`, or striped a shard (stripe offsets)."""
@@ -403,6 +492,10 @@ class HostPort:
 
     def host_now(self, site):
         return 0
+        yield
+
+    def host_silicon(self, site):
+        return True
         yield
 
     def host_wait_done(self, shards, max_polls, max_seconds, begin, site):
@@ -607,7 +700,7 @@ class Firmware:
 
     def layout(self):
         """layout.rs's L1_MAP evaluated: every stage's buffers, merged; the region names for messages; and every
-        buffer, unmerged (a raw unpack or pack's footprint)."""
+        buffer, unmerged (a raw unpack's footprint)."""
         item = self.crate.resolve(self.crate.root, ['layout', 'L1_MAP'])
         stages = self.c.const_value(item)
         ranges = []
@@ -620,7 +713,6 @@ class Firmware:
             if name.endswith('_ADDR') and isinstance(value, int) and value < L1_BYTES and \
                     not name.endswith(('_COORD_ADDR', '_SRC_ADDR')):
                 names.setdefault(value, name[3:-5])
-        lo = min(a for a in names if a >= 0x10000) if names else 0
         ctrl = [a for a in names if 0x12000 <= a < 0x14000]
         if ctrl:
             ranges.append((min(ctrl), max(ctrl) + 64))
@@ -634,11 +726,11 @@ class Firmware:
         starts = sorted(names)
         return merged, (starts, [names[a] for a in starts]), sorted(set(ranges))
 
-    def scenario(self, image, helpers, commands, routing='spread', layers=2, wrap=0):
+    def scenario(self, image, commands, routing='spread', layers=2, wrap=0):
         """`wrap`: the strip chain's counts (each tile's arrival and consumption words and the strips it has taken
         and sent) start `wrap` short of 2^32, as on a tile that has run that long, so a slot or parity taken from a
         count instead of carried fails across the wrap."""
-        mesh = Mesh(self, image, helpers, commands, layers=layers, routing=routing)
+        mesh = Mesh(self, image, commands, layers=layers, routing=routing)
         statics = list(self.c.static_init)
         if wrap:
             start = (1 << 32) - wrap
@@ -666,8 +758,6 @@ WORKLOADS = {
     'prefill with spans': (('prefill', 32800, 16, 0),),
     'prefill with more spans': (('prefill', 66000, 16, 0),),
 }
-# Helper counts replayed: the smallest, the default (7) and the most TTLAB_HELPERS allows (11); not every count between.
-HELPERS = (1, 2, 3, 7, 11)
 
 
 # The strip chain's counts started this short of 2^32 (Firmware.scenario's `wrap`), on the workload whose expert
@@ -675,16 +765,13 @@ HELPERS = (1, 2, 3, 7, 11)
 WRAP = 5
 
 
-def scenarios(images, quick=False):
+def scenarios(images):
     for image in images:
         for workload, commands in WORKLOADS.items():
-            for helpers in (1, 7) if quick else HELPERS:
-                routing = 'hot' if 'hot' in workload else 'spread'
-                yield f'{image}, {helpers} helpers, {workload}', image, helpers, commands, routing, 0
+            routing = 'hot' if 'hot' in workload else 'spread'
+            yield f'{image}, {workload}', image, commands, routing, 0
         commands = WORKLOADS['prefill across the wrap, one hot set of experts']
-        for helpers in (3, 7):
-            label = f'{image}, {helpers} helpers, strip chain counts {WRAP} short of 2^32'
-            yield label, image, helpers, commands, 'hot', WRAP
+        yield f'{image}, strip chain counts {WRAP} short of 2^32', image, commands, 'hot', WRAP
 
 
 def report(label, result):
@@ -702,7 +789,6 @@ def main():
     parser.add_argument('--gen', required=True)
     parser.add_argument('--host', required=True)
     parser.add_argument('--image', action='append')
-    parser.add_argument('--quick', action='store_true')
     parser.add_argument('--only')
     args = parser.parse_args()
     images = args.image or list(IMAGES)
@@ -713,10 +799,10 @@ def main():
         except (Refusal, rs_parse.ParseError) as e:
             print(f'{image}: refused: {e}')
             return 1
-        for label, img, helpers, commands, routing, wrap in scenarios([image], args.quick):
+        for label, img, commands, routing, wrap in scenarios([image]):
             if args.only and args.only not in label:
                 continue
-            result = fw.scenario(img, helpers, commands, routing, wrap=wrap)
+            result = fw.scenario(img, commands, routing, wrap=wrap)
             report(label, result)
             failed |= bool(result.errors)
     return int(failed)

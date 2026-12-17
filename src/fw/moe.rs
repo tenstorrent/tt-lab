@@ -84,47 +84,61 @@ type Sums = InDst<'static, BySfpu, DstRow<0>>;
 fn add_expert(j: &mut TileJob<'_, Fp32>, tile: InSrcA, sums: Sums, scale_bits: u32) -> Sums {
     let moved = j.to_dst_over(tile, sums);
     let sums = j.sfpu_on(moved);
-    sfpu::sfpu_moe_reduce_next_body(scale_bits);
+    sfpu::sfpu_moe_reduce_next_body::<0>(scale_bits);
     sums
 }
 
-/// The four experts' down outputs, weighted by `scale_bits`, added onto blocks first_block.. of the FP32 residual
-/// at `residual` by the packer's FP32 accumulation.
-pub fn reduce_blocks(scale_bits: &[u32; 4], first_block: u32, block_count: u32, residual: u32, outputs: DownOutputs) {
+/// Each row's four experts' down outputs, weighted by its `scale_bits`, added onto blocks first_block.. of its FP32
+/// residual (the first row's at `residual`, the next `residual_stride` on) by the packer's FP32 accumulation, in one
+/// Tensix job.
+pub fn reduce_blocks(
+    scale_bits: &[[u32; 4]],
+    first_block: u32,
+    block_count: u32,
+    residual: u32,
+    residual_stride: u32,
+    outputs: DownOutputs,
+) {
     const { assert!(TT_MOE_DOWN4_EXPERT_BYTES == TT_MOE_BLOCKS * TT_SWIGLU_TILE_BYTES && 4 * TT_MOE_BLOCKS <= 256) };
     let end = first_block + block_count;
-    let (slices, base, step) = match outputs {
-        DownOutputs::Tiles => (false, TT_MOE_DOWN4_L1_ADDR, TT_MOE_BLOCKS),
-        DownOutputs::Slices { base, slice_bytes } => (true, base, slice_bytes / 128),
+    let (slices, base, step, row_bytes) = match outputs {
+        DownOutputs::Tiles => (false, TT_MOE_DOWN4_L1_ADDR, TT_MOE_BLOCKS, 0),
+        DownOutputs::Slices { base, slice_bytes } => (true, base, slice_bytes / 128, 4 * slice_bytes),
     };
     let mut t = Tensix::assume_idle();
     let mut j = t.expert_sum_tiles(base, if slices { 4 } else { 16 });
-    let mut first = first_block;
-    while first < end {
-        let group = if slices { (first - first_block) / 4 } else { first / 4 };
-        let group_first = if slices { first } else { group * 4 };
-        let last = (group_first + 4).min(end);
-        let rows = last - first;
-        if slices {
-            j.tile_values(rows * TT_MVMUL_TILE_DIM); // only the slices' blocks
+    for (row, scale_bits) in (0..).zip(scale_bits) {
+        if row != 0 {
+            j.rebase(base + row * row_bytes); // the row's slices, four slices on
         }
-        j.pack_at(residual + first * TT_MVMUL_TILE_DIM * 4, first - group_first);
-        j.zero_dst();
-        // Each expert's tile through Dst rows 0-7 into the SFPU's sums (LRegs 4 and 5), the next one unpacked while
-        // the last is summed.
-        let e0 = j.unpack(group);
-        let e1 = j.unpack(step + group);
-        let moved = j.to_dst(e0, DstRow::<0>);
-        let mut sums = j.sfpu_on(moved);
-        sfpu::sfpu_moe_reduce_first_body(scale_bits[0]);
-        let e2 = j.unpack(2 * step + group);
-        sums = add_expert(&mut j, e1, sums, scale_bits[1]);
-        let e3 = j.unpack(3 * step + group);
-        sums = add_expert(&mut j, e2, sums, scale_bits[2]);
-        sums = add_expert(&mut j, e3, sums, scale_bits[3]);
-        sfpu::sfpu_moe_reduce_store_body();
-        let _ = j.pack_rows(sums, rows);
-        first = last;
+        let residual = residual + row * residual_stride;
+        let mut first = first_block;
+        while first < end {
+            let group = if slices { (first - first_block) / 4 } else { first / 4 };
+            let group_first = if slices { first } else { group * 4 };
+            let last = (group_first + 4).min(end);
+            let rows = last - first;
+            if slices {
+                j.tile_values(rows * TT_MVMUL_TILE_DIM); // only the slices' blocks
+            }
+            j.pack_at(residual + first * TT_MVMUL_TILE_DIM * 4, first - group_first);
+            j.zero_dst();
+            // Each expert's tile through Dst rows 0-7 into the SFPU's sums (LRegs 4 and 5), the next one unpacked while
+            // the last is summed.
+            let e0 = j.unpack(group);
+            let e1 = j.unpack(step + group);
+            let moved = j.to_dst(e0, DstRow::<0>);
+            let mut sums = j.sfpu_on(moved);
+            sfpu::sfpu_moe_reduce_first_body::<0>(scale_bits[0]);
+            let e2 = j.unpack(2 * step + group);
+            sums = add_expert(&mut j, e1, sums, scale_bits[1]);
+            let e3 = j.unpack(3 * step + group);
+            sums = add_expert(&mut j, e2, sums, scale_bits[2]);
+            sums = add_expert(&mut j, e3, sums, scale_bits[3]);
+            sfpu::sfpu_moe_reduce_store_body();
+            let _ = j.pack_rows(sums, rows);
+            first = last;
+        }
     }
     j.end().wait();
 }
@@ -429,13 +443,12 @@ fn down(desc: &LayerDesc, expert: &[u32; 4], scale_bits: &[u32; 4], shard: u32, 
         );
     }
     profile::stage(TT_PROFILE_EXPERT);
-    reduce_blocks(scale_bits, first_block, block_count, TT_MOE_RESIDUAL_L1_ADDR, DownOutputs::Tiles);
+    reduce_blocks(&[*scale_bits], first_block, block_count, TT_MOE_RESIDUAL_L1_ADDR, 0, DownOutputs::Tiles);
     profile::stage(TT_PROFILE_RESIDUAL);
 }
 
 /// The local peers the router's rows split over (blocks of 16 experts), and this shard's: `rows` logits from byte
 /// `offset`, computed by one of `parts` consecutive peers from `first` that gather the logits among them.
-#[repr(C)]
 pub struct RouterSlice {
     pub rows: u32,
     pub offset: u32,

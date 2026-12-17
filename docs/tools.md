@@ -19,6 +19,39 @@ input files with the raw cycles, and refuses to repeat a comparison it already h
 builds must be made with `./make.py --env PROFILE=1`: a normal build has no stage marks and
 refuses `--profile`.
 
+## Resetting a Blackhole device (`tools/bh_reset.rs`)
+
+`_out/bh-reset` (built by `./make.py :build`) checks a set of Blackhole chips and, when asked, resets
+their Tensix tiles without an ASIC reset, in about 0.6 s for four chips where `tt-smi -r` takes about
+20 s:
+
+```sh
+_out/bh-reset                     # check: reads only
+_out/bh-reset healthy             # the check, then a four-instruction BRISC program on every Tensix
+_out/bh-reset reset               # healthy, the reset, healthy again
+_out/bh-reset asic                # an ASIC reset, then reset
+```
+
+`--device 0,1` names the chips (`/dev/tenstorrent/N`; default every one present). Chips linked by
+Ethernet are reset together, every step on all of them before the next, so name all of them or none.
+It holds every chip it names open exclusively for its whole run, so a chip another process has open is
+refused before anything is touched. While it runs it asks the driver for the power tt-lab asks for:
+the maximum AI clock, the GDDR PHYs awake and the Tensix tiles enabled, not the L2CPU. The check never
+reads a RISC register of a tile whose clock is off.
+
+The reset is the ARC firmware's whole-grid Tensix tile reset, with every RISC held and the NOC drained
+first. It clears each Tensix's thread state, semaphores, pending waits, configuration, NIU, overlay
+and command FIFOs; Dst, L1 and DRAM survive it, so a small BRISC program zeroes them. It never resets
+the ASIC or touches firmware.
+
+`asic` first resets the ASIC through the driver, as tt-umd does, then waits until each chip is back on
+the bus and its firmware has booted, trained DRAM and restarted its heartbeat; Ethernet links may
+still be training (`check` shows them).
+
+It needs tt-kmd 2.11.0 or later: its ARC messages go through the driver, which owns the ARC's queue.
+
+Exit 0 healthy, 2 not (the last line says why), 3 a PCIe path that doesn't answer, 1 an error.
+
 ## SFPU kernel compiler (`tools/sfpu.py`)
 
 The firmware's SFPU code is written in `src/fw/kernels.sfpu` and compiled by `tools/sfpu.py` (Python
@@ -131,8 +164,9 @@ the hardware the firmware drives: L1 words, the NoC's command buffers and counte
 between chips, DRAM, and BRISC's store buffer and L0 data cache. The host's side (the words it
 writes before the firmware starts, the commands, the handshake) comes from source too
 (`src/host/tt_backend.rs`), with each scenario's placement and DRAM plan. The scenarios cover
-prefill and decode commands on each image, with several helper counts, and one starts the strip
-chain's counts just short of 2^32 so anything that wraps wrong fails.
+prefill and decode commands on each image, with the firmware's helper count (`TT_HELPERS`, a
+build-time constant), and one starts the strip chain's counts just short of 2^32 so anything that
+wraps wrong fails.
 
 One replay covers every interleaving, not just the one a test run happens to see. That's the Kahn
 process network argument: tiles block only on counters that only grow, and no branch depends on
@@ -149,21 +183,24 @@ and the engine tracks the order between accesses with vector clocks.
   nothing ordering them; this covers NoC transfers in flight, the Tensix's unpacks and packs while
   their jobs are unwaited, NoC reads still in flight when a tile moves on to its next command, and
   host stores read back without a fence between (the hazard on hosts with weaker memory ordering
-  than x86).
+  than x86). A pack outside a typed job's view (a `Pacr` written here, `pack_row_groups`, a
+  `TileJob`'s) writes where the packer's base, output format, strides and destination counters put
+  it, followed through the instructions and config writes that set them; one it can't place is
+  refused.
 - **Stale data:** NoC reads of bytes BRISC stored without draining them, and BRISC loads that hit
   an L0 cache line from before another agent's write.
 - **Layout:** accesses outside the image's L1 map (`layout.rs`'s `L1_MAP`, evaluated from the
   source) and overlapping buffers within one phase.
 - **Arithmetic:** what a debug build would panic on, though the firmware is built without overflow
-  checks: overflow of a plain `+ - *`, oversized shifts, out-of-range buffer accesses. An intended
-  wrap says so (`wrapping_add` and the rest).
+  checks: overflow of `+ - *`, unary `-`, `abs`, `pow`, `next_multiple_of` and integer sums,
+  oversized shifts, a `clamp` whose bounds cross, out-of-range buffer accesses. An intended wrap
+  says so (`wrapping_add` and the rest).
 - **Coverage:** a branch on data the replay doesn't model (values the Tensix computes) is an
   error, so nothing goes unreplayed. The router's choice is the one such value, supplied per
   scenario.
 
-**Running it.** `./make.py :test` runs it on every image with one and seven helpers (`--quick`),
-then its planted-bug tests (`test_fwcheck.py`) and its regression cases (`regress.py`), with the
-report in `_out/fwcheck.log`. For every helper count:
+**Running it.** `./make.py :test` runs it on every image, then its planted-bug tests and
+regression cases (`test_fwcheck.py`), with the report in `_out/fwcheck.log`. By hand:
 
 ```sh
 python3 tools/fwcheck/fwcheck.py --src src/fw --gen _out/fw/gen --host src/host
@@ -180,14 +217,14 @@ drain at one of the two sites named. Code outside the subset fwcheck reads is re
 file:line before anything runs.
 
 **Adding a check.** The checker has three parts. The Rust-subset front end (`rs_parse.py`,
-`rs_compile.py`, `rs_rt.py`, with `rs_run.py`, `regress.py` and `regress/`) and the replay engine
+`rs_compile.py`, `rs_rt.py`, with `rs_run.py` and `regress.rs`) and the replay engine
 with its hardware model (`engine.py`) know nothing of this firmware. `host_model.py` is the
 firmware's part: the tiles and the host as `main.rs` sets them up, the trusted layer's functions as
 the checker's primitives, the scenarios and the router oracle. A new hazard goes in `engine.py`; a
 new scenario or primitive in `host_model.py`. Each comes with a planted-bug test in
 `test_fwcheck.py`: an in-memory edit of the source that reintroduces the bug, and the message the
 replay must fail with. A front-end bug found by fuzzing against rustc becomes a minimized case in
-`regress/`, with rustc's answer in its header.
+`regress.rs`, with rustc's answer in its header.
 
 Prior art: like Miri, Rust's MIR interpreter, it runs the program's own code rather than a model of
 it. That makes it a lighter alternative to model checking a separate model of the protocol with
@@ -216,7 +253,8 @@ Anything else is refused at its file:line.
   `record as *const T as usize` for an L1 record's address (the only pointer form); closures; the
   integer, `Option`, slice and atomic methods the firmware uses. No `unsafe` or `asm!`, and no
   macros but `cfg!`, `assert!` in const context, `offset_of!`, the Tensix-word macros and
-  `unroll8!`.
+  `unroll8!`. A Tensix word `push`ed outside the trusted layer is an instruction's struct literal,
+  so the replay reads its fields.
 - L1 records: a `#[repr(C)]` struct of `Vol` words placed with `hw::at`; its fields are addresses
   by C layout, `.get()`/`.set()` loads and stores.
 - Waits: `while COND {}` or `while COND { fence(); }`, reading only L1 words and NoC registers.

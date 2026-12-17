@@ -9,7 +9,6 @@ use crate::mesh::noc::{self, id};
 use crate::tensix::{Format, Matvec, Tensix};
 
 /// A tensor in a DRAM bank (or any tile's L1): its NoC coordinate and address.
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Dram {
     pub coord: u32,
@@ -25,7 +24,6 @@ impl Dram {
 /// Strips read ahead of their matvec, during the matvec before it: up to two, the first in staging buffer `buffer`
 /// and the second in the buffer after it, under IDs 2 and 3, so that waits on IDs 0 and 1 in between don't wait for
 /// them. A bias read issued with ID 2 before them completes with the first.
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 #[must_use = "strips read ahead are the next matvec's: pass them to it"]
 pub struct Ahead {
@@ -35,7 +33,6 @@ pub struct Ahead {
 
 /// The next matvec's weight (same format and width), whose first strips a matvec reads into its staging buffers as
 /// they come free after its own last strip.
-#[repr(C)]
 pub struct Next {
     pub weight: Dram,
     pub blocks: u32,

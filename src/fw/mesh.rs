@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use crate::constants::*;
 use crate::hw::{Vol, at, fence, fence_l1, rd32, wait_reached, wr32};
-use crate::mesh::noc::{NOC1_PEER, NOC1_WRITE, WRITE, id};
+use crate::mesh::noc::{NOC1_WRITE, WRITE, id};
 
 /// Shards in this image's mapping, local peers (shards on one chip) and chips.
 pub const SHARDS: u32 = if cfg!(feature = "shards32") { 32 } else { 8 };
@@ -30,15 +30,15 @@ pub fn peer_coord(peer: u32) -> u32 {
     rd32(TT_L1_SHARD_COORD_ADDR + peer * 4)
 }
 
-/// During a prefill command across chips, gathers and fan-outs among all peers send half their writes north on NoC 1
-/// (the shorter way round the column); set by prefill, cleared once every peer write is waited for.
+/// During a prefill command, gathers and fan-outs among all peers send half their writes north on NoC 1 (the shorter
+/// way round the column); set by prefill, cleared once every peer write is waited for.
 pub static PEER_NORTH: AtomicBool = AtomicBool::new(false);
 
 /// Which exchange this is, in the span's top byte: an expert pass's expert + 1 (set by its caller), else 0.
 pub static EXCHANGE_TAG: AtomicU32 = AtomicU32::new(0);
 
 fn peer_north() -> bool {
-    SHARDS > PEERS && PEER_NORTH.load(Relaxed)
+    PEER_NORTH.load(Relaxed)
 }
 
 /// One arrival at `dst_coord`'s slot for this tile (its own slot: an early next arrival can't stand in for a late
@@ -75,11 +75,7 @@ fn peer_write_north(coord: u32, addr: u32, src: u32, size: u32) -> bool {
     if dy <= COLUMN_ROWS / 2 {
         return false;
     }
-    NOC1_PEER.wr(noc::TARG_ADDR_LO, src);
-    NOC1_PEER.wr(noc::RET_ADDR_LO, addr);
-    NOC1_PEER.wr(noc::RET_ADDR_HI, coord);
-    NOC1_PEER.wr(noc::AT_LEN_BE, size);
-    NOC1_PEER.trigger();
+    noc::write_noc1(coord, addr, src, size);
     true
 }
 
@@ -315,9 +311,10 @@ pub fn exchange_finish(
         wait_reached(state.in_sequence.addr(), seq);
         fence();
         let in_offset = state.in_offset.get();
-        let in_bytes = state.in_bytes.get() & 0xFF_FFFF;
-        if state.in_bytes.get() >> 24 != state.tag.get() {
-            wr32(TT_L1_SENTINEL_ADDR, 0xBADE_0000 | (state.in_bytes.get() >> 24) << 8 | state.tag.get());
+        let span = state.in_bytes.get();
+        let in_bytes = span & 0xFF_FFFF;
+        if span >> 24 != state.tag.get() {
+            wr32(TT_L1_SENTINEL_ADDR, 0xBADE_0000 | (span >> 24) << 8 | state.tag.get());
             #[allow(clippy::empty_loop)]
             loop {}
         }

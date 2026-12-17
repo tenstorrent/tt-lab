@@ -120,6 +120,7 @@ pub struct Weights {
     pub config: Config,
     checkpoint: Checkpoint,
     pub records: Vec<Record>,
+    index: HashMap<String, usize>, // the records by name
     sources: Vec<Source>,
     // The checkpoint tensors record i is the last to read and no record uses in place: convert(i) releases them.
     released_after: Vec<Vec<usize>>,
@@ -211,7 +212,9 @@ impl Weights {
             add(g("post_attention_norm.weight"), linear, &[dim], post_norm);
         }
         let f32_values = records.iter().map(|_| OnceLock::new()).collect();
-        let mut weights = Weights { config, checkpoint, records, sources, released_after: Vec::new(), f32_values };
+        let index = records.iter().enumerate().map(|(i, record)| (record.name.clone(), i)).collect();
+        let released_after = Vec::new();
+        let mut weights = Weights { config, checkpoint, records, index, sources, released_after, f32_values };
 
         // A load converts each record once, in this order, so a converted tensor's pages are dropped after its last
         // record and the load's footprint stays about one tensor. Tensors used in place stay mapped. The device
@@ -357,8 +360,8 @@ impl Weights {
         Ok(())
     }
 
-    fn find(&self, name: &str) -> Option<usize> {
-        self.records.iter().position(|record| record.name == name)
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.index.get(name).copied()
     }
 
     /// A record's values widened from the checkpoint's BF16 to F32 (the CPU model's biases, norms, sinks and router
@@ -474,7 +477,6 @@ const EXPERT_CACHE_BYTES: u64 = 32 << 30;
 /// views of the checkpoint's read-only mmaps); expert strips are converted when used.
 pub struct DeviceWeights {
     pub hf: Weights,
-    index: HashMap<String, usize>,
     converted: Vec<Option<Box<[u8]>>>,
     pub places: Vec<Weight>,
     pub loaded: Vec<bool>,
@@ -571,10 +573,8 @@ impl DeviceWeights {
         let begin = Instant::now();
         let hf = Weights::open(directory)?;
         let mut converted = Vec::new();
-        let mut index = HashMap::new();
         let mut bytes = 0;
         for (i, record) in hf.records.iter().enumerate() {
-            index.insert(record.name.clone(), i);
             let mut payload = None;
             if record.format != FORMAT_BFP8_STRIP && hf.view(i).is_none() {
                 let mut out = vec![0u8; record.size as usize].into_boxed_slice();
@@ -589,7 +589,6 @@ impl DeviceWeights {
         let records = hf.records.len();
         Ok(DeviceWeights {
             hf,
-            index,
             converted,
             places: vec![Weight::default(); records],
             loaded: vec![false; records],
@@ -601,23 +600,19 @@ impl DeviceWeights {
         })
     }
 
-    pub fn find(&self, name: &str) -> Option<usize> {
-        self.index.get(name).copied()
-    }
-
     /// Record i's payload where it is in memory (all but the expert strips).
     pub fn payload(&self, i: usize) -> Option<&[u8]> {
         self.hf.view(i).or(self.converted[i].as_deref())
     }
 
-    /// `use_` on record i's payload, expert strips converted for the call.
-    fn with_payload<R>(&self, i: usize, use_: impl FnOnce(&[u8]) -> R) -> Result<R, Error> {
+    /// `use_` on record i's payload, expert strips converted into `scratch` (reused across calls).
+    fn with_payload<R>(&self, i: usize, scratch: &mut Vec<u8>, use_: impl FnOnce(&[u8]) -> R) -> Result<R, Error> {
         if let Some(payload) = self.payload(i) {
             return Ok(use_(payload));
         }
-        let mut payload = vec![0u8; self.hf.records[i].size as usize];
-        self.hf.convert(i, &mut payload)?;
-        Ok(use_(&payload))
+        scratch.resize(self.hf.records[i].size as usize, 0);
+        self.hf.convert(i, scratch)?;
+        Ok(use_(scratch))
     }
 
     /// `f` on one expert's BFP8 strips of expert record i (the proxy's); a conversion's refusal panics.
@@ -648,6 +643,7 @@ impl DeviceWeights {
         let mut dram = Dram::new(mesh.chips);
         let mut idle = platform::idle_tiles(mesh)?;
         let mut places = std::mem::take(&mut self.places);
+        let mut scratch = Vec::new();
         // A copy's refusal stops the copies; done() returns it, or the placement's.
         let failed = RefCell::new(Ok(()));
         let mut write = |dest: Dest, bytes: &[u8]| {
@@ -700,8 +696,9 @@ impl DeviceWeights {
                     return Err(format!("striped weight has unsupported silicon geometry: {}", record.name));
                 }
                 let place = &mut places[i];
-                let placed =
-                    self.with_payload(i, |data| place_stripes(mesh, &mut dram, kind, items, data, place, &mut write))?;
+                let placed = self.with_payload(i, &mut scratch, |data| {
+                    place_stripes(mesh, &mut dram, kind, items, data, place, &mut write)
+                })?;
                 done(placed, &record.name, false)?;
                 self.loaded[i] = true;
                 total += record.size;
@@ -745,8 +742,9 @@ impl DeviceWeights {
             }
             check_strips(record)?;
             let to_l1 = if record.name.ends_with("_exps.bias") { Some(&mut idle) } else { None };
-            let placed =
-                self.with_payload(i, |data| place_per_chip(mesh, &mut dram, to_l1, data, &mut places[i], &mut write))?;
+            let placed = self.with_payload(i, &mut scratch, |data| {
+                place_per_chip(mesh, &mut dram, to_l1, data, &mut places[i], &mut write)
+            })?;
             done(placed, &record.name, false)?;
             self.loaded[i] = true;
             total += record.size * chips;

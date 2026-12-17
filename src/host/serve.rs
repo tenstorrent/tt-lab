@@ -14,12 +14,14 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_QUEUED_JOBS: usize = 8;
+/// How long no generation request waits before the engine rests.
+const IDLE_REST: Duration = Duration::from_secs(2);
 
 /// What the first request in a connection's input is.
 enum Head<'a> {
@@ -296,6 +298,8 @@ fn request(
 /// What serve runs the model on (main.rs's DeviceEngine, or FakeEngine): one context of positions 0 to
 /// context() - 1, whose K/V the engine keeps between calls. prefill computes positions [position, position +
 /// tokens.len()) and decode one position; after decode, or prefill with `logits`, logits() is the last position's.
+/// rest puts the engine at rest with the context held, for when no request is waiting; the next prefill or decode
+/// wakes it.
 pub trait Engine {
     fn context(&self) -> usize;
     fn vocabulary(&self) -> usize;
@@ -307,6 +311,9 @@ pub trait Engine {
     fn prefill(&mut self, tokens: &[u32], position: usize, logits: bool) -> Result<(), Error>;
     fn decode(&mut self, token: u32, position: usize) -> Result<(), Error>;
     fn logits(&self) -> &[f32];
+    fn rest(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// Where a connection's bytes come from and go: a socket, or (--stdio) stdin and stdout.
@@ -1197,12 +1204,14 @@ pub struct Server<'a> {
     listener: Option<TcpListener>,
     connections: Vec<Connection>,
     next_connection_id: u64,
+    idle_since: Option<Instant>, // when a generation request last waited; None once the engine rests
 }
 
 impl<'a> Server<'a> {
     pub fn new(options: Options, tokenizer: &'a Tokenizer, engine: &'a mut dyn Engine) -> Result<Server<'a>, Error> {
         let jobs = Jobs::new(tokenizer, engine.vocabulary())?;
-        Ok(Server { options, engine, jobs, listener: None, connections: Vec::new(), next_connection_id: 0 })
+        let idle_since = Some(Instant::now());
+        Ok(Server { options, engine, jobs, listener: None, connections: Vec::new(), next_connection_id: 0, idle_since })
     }
 
     fn connection(&mut self, peer: Peer) {
@@ -1285,8 +1294,6 @@ impl<'a> Server<'a> {
             if fds[i + 1].revents & (POLLIN | POLLHUP | POLLERR) != 0 {
                 receive(&mut self.connections[i]);
             }
-            self.answer_requests(i);
-            send_pending(&mut self.connections[i]);
         }
         if fds[0].revents & POLLIN != 0 {
             self.accept_connections();
@@ -1294,12 +1301,36 @@ impl<'a> Server<'a> {
         let next = self.jobs.next_connection();
         let connection = self.connections.iter_mut().find(|c| Some(c.id) == next && !c.closed);
         self.jobs.step(&mut *self.engine, connection);
+        // After the step, so what it finished goes out without waiting for the next poll.
+        for i in 0..self.connections.len() {
+            self.answer_requests(i);
+            send_pending(&mut self.connections[i]);
+        }
         self.connections.retain(|c| !c.closed);
+        // After answering, so a request that just arrived counts as waiting.
+        self.rest_when_idle(self.jobs.next_connection().is_some());
+    }
+
+    /// The engine rests once no generation request has waited (`waiting`) for IDLE_REST; a request's first engine call
+    /// wakes it.
+    fn rest_when_idle(&mut self, waiting: bool) {
+        if waiting {
+            self.idle_since = Some(Instant::now());
+        } else if self.idle_since.is_some_and(|since| since.elapsed() >= IDLE_REST) {
+            self.idle_since = None;
+            match self.engine.rest() {
+                Ok(()) => log(&[b"serve: resting"]),
+                Err(error) => log(&[b"serve: cannot rest: ", error.as_bytes()]),
+            }
+        }
     }
 
     fn accept_connections(&mut self) {
         while let Some(Ok((stream, _))) = self.listener.as_ref().map(|l| l.accept()) {
-            if self.connections.len() >= MAX_CONNECTIONS || stream.set_nonblocking(true).is_err() {
+            if self.connections.len() >= MAX_CONNECTIONS
+                || stream.set_nonblocking(true).is_err()
+                || stream.set_nodelay(true).is_err()
+            {
                 continue;
             }
             self.connection(Peer::Socket(stream));

@@ -24,20 +24,21 @@ def sfpu_mvmul_fold_rows_body(row):
     sfpstore(a, row)
     sfpstore(b, row + 2)
 
-@sfpu(bits=('scale_bits',), outputs={'acc0': 4, 'acc1': 5})
+# The experts' weighted sum: the first expert's rows at `offset` (and the next ones', below, at theirs).
+@sfpu(templates=('offset',), bits=('scale_bits',), outputs={'acc0': 4, 'acc1': 5})
 def sfpu_moe_reduce_first_body(scale_bits):
-    a = sfpload(0, fmt='bf16')
-    b = sfpload(2, fmt='bf16')
+    a = sfpload(offset, fmt='bf16')
+    b = sfpload(offset + 2, fmt='bf16')
     scale = sfploadi(scale_bits)
     acc0 = sfpmul(a, scale)
     acc1 = sfpmul(b, scale)
     return acc0, acc1
 
-@sfpu(bits=('scale_bits',), inputs={'acc0': 4, 'acc1': 5},
+@sfpu(templates=('offset',), bits=('scale_bits',), inputs={'acc0': 4, 'acc1': 5},
       outputs={'out0': 4, 'out1': 5})
 def sfpu_moe_reduce_next_body(scale_bits, acc0, acc1):
-    a = sfpload(0, fmt='bf16')
-    b = sfpload(2, fmt='bf16')
+    a = sfpload(offset, fmt='bf16')
+    b = sfpload(offset + 2, fmt='bf16')
     scale = sfploadi(scale_bits)
     out0 = sfpmad(a, scale, acc0)
     out1 = sfpmad(b, scale, acc1)

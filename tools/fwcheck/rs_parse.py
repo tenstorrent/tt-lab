@@ -618,7 +618,7 @@ class Parser:
         while not self.accept('>'):
             if self.is_('>>'):
                 # Split '>>' into two '>' (nested generics).
-                kind, _, line = self.peek()
+                _, _, line = self.peek()
                 self.toks[self.i] = ('punct', '>', line)
                 self.toks.insert(self.i + 1, ('punct', '>', line))
                 continue

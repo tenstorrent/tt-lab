@@ -61,7 +61,7 @@ mod entry {
         NOC1_WRITE.wr(noc::TARG_ADDR_HI, noc::own_coord_on(1));
         NOC1_WRITE.wr(noc::PACKET_TAG, id::tag(id::EXCHANGE));
         NOC1_WRITE.wr(noc::CTRL, noc::CTRL_WR_NONPOSTED);
-        // And its peer buffer, on ID 0: peer writes across chips, the strip chain on one chip.
+        // And its peer buffer, on ID 0: prefill's peer writes north, and the strip chain on one chip.
         NOC1_PEER.wr(noc::TARG_ADDR_MID, 0);
         NOC1_PEER.wr(noc::TARG_ADDR_HI, noc::own_coord_on(1));
         NOC1_PEER.wr(noc::RET_ADDR_MID, 0);
@@ -81,9 +81,12 @@ mod entry {
         noc::reg_wr(0, noc::COUNTER_CLEAR, 0xFFFF);
     }
 
-    // The boot jump at 0 (brisc.ld keeps .text.boot first and asserts it is one jump), then the stack and .bss: a
-    // firmware load writes only text and data, so static variables would otherwise start with whatever the previous
-    // image left in L1.
+    // The boot jump at 0 (brisc.ld keeps .text.boot first and asserts it is one jump); the TRISCs released into the
+    // park loop below rather than held in reset (a TRISC in reset never clock-gates, and keeps the instruction thread's
+    // clock running too); then the stack and .bss: a firmware load writes only text and data, so static variables
+    // would otherwise start with whatever the previous image left in L1. A tile no shard uses gets only the bytes below
+    // TT_PARK_END and a zero word there: its BRISC parks the TRISCs, then waits (silicon) or holds itself in reset
+    // (ttsim: TT_BOOT_SOFT_RESET_ADDR).
     #[allow(unsafe_code)]
     mod boot {
         core::arch::global_asm!(
@@ -91,8 +94,31 @@ mod entry {
             ".global _start",
             "_start:",
             "    j 3f",
-            ".section .text",
+            ".section .text.park, \"ax\"",
             "3:",
+            "    li t0, 0xFFB12000",
+            "    la t1, 5f",
+            "    sw t1, 0x228(t0)", // TRISC0_RESET_PC
+            "    sw t1, 0x22C(t0)", // TRISC1_RESET_PC
+            "    sw t1, 0x230(t0)", // TRISC2_RESET_PC
+            "    li t1, 7",
+            "    sw t1, 0x234(t0)", // TRISC_RESET_PC_OVERRIDE
+            "    lw t1, {boot_soft_reset}(zero)",
+            "    sw t1, 0x1B0(t0)", // SOFT_RESET_0: NCRISC held (TT_BOOT_SOFT_RESET_ADDR)
+            "    lw t1, {park_end}(zero)",
+            "    bnez t1, 6f",
+            "4:",
+            "    j 4b",
+            // Blocks forever on a read of this TRISC's PC buffer, which nothing writes. The clock gates only once
+            // the icache is idle, which takes a non-branch instruction after the load.
+            "5:",
+            "    lui t0, 0xFFE80",
+            "    lw t0, 0(t0)",
+            "    nop",
+            "7:",
+            "    j 7b",
+            ".section .text.start, \"ax\"",
+            "6:",
             "    li sp, 0xFFB02000",
             "    la t0, __bss_start",
             "    la t1, __bss_end",
@@ -105,6 +131,8 @@ mod entry {
             "    call brisc_main",
             "4:",
             "    j 4b",
+            park_end = const crate::constants::TT_PARK_END,
+            boot_soft_reset = const crate::constants::TT_BOOT_SOFT_RESET_ADDR,
         );
     }
 

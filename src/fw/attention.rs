@@ -69,7 +69,6 @@ pub fn block_count(tokens: u32) -> u32 {
 
 /// Where a layer keeps its keys and values: each piece holds its blocks' keys, then their values value_offset bytes
 /// on. Cache block b is in piece (b / TT_KV_SPREAD_BLOCKS) % pieces.
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KvCache {
     pub piece: [Dram; TT_KV_MAX_PIECES as usize],
@@ -1146,11 +1145,9 @@ pub fn output_projection(weight: Dram, bias: Dram, shard: u32, ahead: Ahead) {
 
 /// This shard's part of attention: `query_heads` query heads from query_head_first (all of one KV head), and its
 /// piece of the kv_group shards that share that KV head, peers group_first...
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AttentionShard {
     pub shard: u32,
-    pub shard_count: u32,
     pub q_start: u32,
     pub q_end: u32,
     pub kv_start: u32,
@@ -1169,13 +1166,12 @@ const fn attention_block_bound(blocks: u32, shard: u32, shards: u32) -> u32 {
 
 impl AttentionShard {
     pub fn get() -> AttentionShard {
-        let shard = mesh::shard_index();
+        let shard = mesh::shard_index() % TT_MAX_GLOBAL_SHARDS; // a helper's: its shard's
         let q_start = attention_block_bound(TT_QUERY_ROW_BLOCKS, shard, SHARDS);
         let q_end = attention_block_bound(TT_QUERY_ROW_BLOCKS, shard + 1, SHARDS);
         let kv_group = if SHARDS > TT_GPT_OSS_KV_HEADS { SHARDS / TT_GPT_OSS_KV_HEADS } else { 1 };
         AttentionShard {
             shard,
-            shard_count: SHARDS,
             q_start,
             q_end,
             kv_start: attention_block_bound(TT_KV_ROW_BLOCKS, shard, SHARDS),
@@ -1379,20 +1375,13 @@ pub mod prefill_word {
 }
 const _: () = assert!(prefill_word::combine::COORDS + TT_ATTENTION_SPANS_MAX <= TT_PREFILL_TASK_WORDS);
 
-/// The helper tiles a shard has (the partner is helper 0).
-/// How many helper tiles this shard has in prefill (the host's count).
-pub fn prefill_helpers() -> u32 {
-    rd32(TT_L1_HELPER_COUNT_ADDR)
-}
-
 /// Helper `helper`'s NoC coordinate (on its shard).
 pub fn helper_coord(helper: u32) -> u32 {
     rd32(TT_L1_HELPER_COORD_ADDR + helper * 4)
 }
 
 /// Each helper's last task's sequence number (on a shard).
-static PREFILL_HELPER_SEQUENCE: [AtomicU32; TT_MAX_HELPERS as usize] =
-    [const { AtomicU32::new(0) }; TT_MAX_HELPERS as usize];
+static PREFILL_HELPER_SEQUENCE: [AtomicU32; TT_HELPERS as usize] = [const { AtomicU32::new(0) }; TT_HELPERS as usize];
 
 /// The word on the shard where helper `helper` writes each finished task's sequence number.
 pub const fn prefill_helper_done(helper: u32) -> u32 {
@@ -1412,8 +1401,8 @@ pub fn prefill_partner_words(helper: u32) {
 }
 
 /// Sends the task words up to word `last` (= `value`, read back first: the NoC reads the stores, and a fence alone
-/// doesn't drain a BRISC store) and `bytes` at `addr` to the same address, then the task's sequence number, which it
-/// returns. The words are free again once it returns.
+/// doesn't drain a BRISC store) and `bytes` at `addr` to the same address, then the task's sequence number (unwaited:
+/// the next post's first wait covers it), which it returns. The words are free again once it returns.
 #[inline(never)]
 pub fn prefill_partner_send(last: u32, value: u32, addr: u32, bytes: u32, helper: u32) -> u32 {
     let partner = helper_coord(helper);
@@ -1432,7 +1421,6 @@ pub fn prefill_partner_send(last: u32, value: u32, addr: u32, bytes: u32, helper
     task_word(prefill_word::SEQUENCE, sequence);
     while rd32(TASK) != sequence {}
     noc::write_async(partner, TASK, TASK, 4, false);
-    noc::wait_id(id::BLOCKING, 0);
     sequence
 }
 
@@ -1735,10 +1723,10 @@ fn tokens_spans(
     spans: u32,
     groups: u32,
 ) {
-    let mut upper = [0u32; TT_MAX_HELPERS as usize];
+    let mut upper = [0u32; TT_HELPERS as usize];
     let quarter = if pieces > 1 { a.piece } else { 0 };
     let head_first = a.query_head_first % GROUP;
-    for helper in 0..prefill_helpers() {
+    for helper in 0..TT_HELPERS {
         let tile = 1 + helper;
         let g = div(tile, spans);
         let group_first = div(g * tokens + groups - 1, groups);
@@ -1781,7 +1769,7 @@ fn tokens_spans(
             mine,
         );
     }
-    for helper in 0..prefill_helpers() {
+    for helper in 0..TT_HELPERS {
         prefill_partner_wait(*upper.at(helper), helper);
     }
 }
@@ -1807,13 +1795,15 @@ pub fn tokens(
 ) {
     let desc_addr = desc.addr();
     let cache = KvCache::of(desc);
-    let tiles = if helped { 1 } else { 1 + prefill_helpers() };
-    let mut upper = [0u32; TT_MAX_HELPERS as usize];
+    let tiles = if helped { 1 } else { 1 + TT_HELPERS };
+    let mut upper = [0u32; TT_HELPERS as usize];
     sinks.wait();
     profile::stage(TT_PROFILE_KVCACHE);
     // Across chips one piece is a decode token's sliding layer, which keeps its tokens.
     let one = SHARDS <= TT_GPT_OSS_KV_HEADS || cache.pieces == 1;
-    let helpers = if SHARDS <= TT_GPT_OSS_KV_HEADS || !one { tiles - 1 } else { 0 };
+    // The pass runs on the first TT_ATTENTION_PASS_TILES_MAX of them, the combine on all.
+    let pass_tiles = tiles.min(TT_ATTENTION_PASS_TILES_MAX);
+    let helpers = if SHARDS <= TT_GPT_OSS_KV_HEADS || !one { pass_tiles - 1 } else { 0 };
     let head_first = a.query_head_first % GROUP;
     let sink_first = a.query_head_first - head_first;
     let halves = helped as u32;
@@ -1824,8 +1814,8 @@ pub fn tokens(
     } else {
         0
     };
-    let spans = if helpers != 0 { spans(split_rows, tiles) } else { 1 };
-    let groups = div(tiles, spans);
+    let spans = if helpers != 0 { spans(split_rows, pass_tiles) } else { 1 };
+    let groups = div(pass_tiles, spans);
     let split = if spans > 1 { spans } else { 0 };
     let kept = if helpers != 0 { div(tokens + groups - 1, groups) } else { tokens };
     // A decode token's helper runs once the quarter holds more than helper_runs() runs (first_half_rows); only with

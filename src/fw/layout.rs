@@ -249,11 +249,14 @@ const _: () = assert!(
             && TT_MVMUL_ROWS_MAX / 8 * TT_PREFILL_GROUP_BYTES / (SHARDS / PEERS) <= TT_PCIE_STAGE_BYTES)
 );
 
-/// An expert pass's most rows: TT_PREFILL_PASS_GROUPS_MAX token groups, a group tile's own groups at most its down
-/// input set's; the reduction reads back DOWN_ROWS rows' slices at a time. A tile computes up to TILE_ROWS of a
-/// pass's rows (the token-group kernel takes up to four groups).
+/// An expert pass's most rows and a group tile's share of them: across chips TT_PREFILL_PASS_GROUPS_MAX token groups,
+/// 8 rows a group tile (a shard's down input set holds one group beside its chip stage); on one chip 16 a group tile
+/// (its input slots and its set's two groups), 192 for a shard and eleven helpers. The reduction reads back DOWN_ROWS
+/// rows' slices at a time. A tile computes up to TILE_ROWS of a pass's rows (the token-group kernel takes up to four
+/// groups).
 const PASS_GROUPS: u32 = pass_groups(SHARDS);
-pub const PASS_ROWS: u32 = 8 * TT_PREFILL_PASS_GROUPS_MAX;
+pub const PASS_TILE_ROWS: u32 = if SHARDS > TT_MAX_SHARDS { 8 } else { 16 };
+pub const PASS_ROWS: u32 = if SHARDS > TT_MAX_SHARDS { 8 * TT_PREFILL_PASS_GROUPS_MAX } else { 12 * PASS_TILE_ROWS };
 pub const DOWN_ROWS: u32 = 2 * PASS_GROUPS;
 pub const TILE_ROWS: u32 = 32;
 // The reduction unpacks a row's slices (moe::reduce_blocks) in 128-byte Z steps, the next slice down_bytes on.
@@ -550,16 +553,16 @@ const fn prefill_embeddings() -> Regions {
     list
 }
 
-/// The attention half's norms (across chips, the batch after's under this batch's Q, K and V), with Q's first strips
-/// read ahead (its bias into the rows' outputs).
-const fn prefill_attention_norm() -> Regions {
+/// The attention half's norms, with Q's first strips read ahead (its bias into the rows' outputs); `after`: across
+/// chips, the batch after's, finished after this batch's attention (its output slices kept, no strips read).
+const fn prefill_attention_norm(after: bool) -> Regions {
     let mut list = Regions::new();
     batch(&mut list);
     norms(&mut list, true, ROWS);
     groups(&mut list);
     row_outputs(&mut list);
     kvs(&mut list);
-    list.add(bf16_strips(TT_GPT_OSS_DIM, 2));
+    list.add(if after { ATTENTION_OUT_ROWS } else { bf16_strips(TT_GPT_OSS_DIM, 2) });
     list
 }
 
@@ -615,14 +618,18 @@ const fn prefill_attention() -> Regions {
     list.add(region(TT_ATTENTION_OUTPUT_SAVE_L1_ADDR, TT_ATTENTION_SAVE_SLOTS * TT_ATTENTION_PARTIAL_BYTES));
     list.add(ATTENTION_OUT_ROWS);
     list.add(region(TT_ATTENTION_OUT_L1_ADDR, DECODE_GROUP_QUERY_BYTES));
+    if SHARDS > PEERS {
+        norms(&mut list, false, ROWS); // the batch after's, posted
+    }
     list
 }
 
 /// The rows' outputs gathered: across chips as token groups, on one chip through the two vectors into the
-/// projection's token groups; meanwhile the projection's first strips are read into the staging buffers after the
-/// first (its bias into the gathered rows, or on one chip the rows' outputs).
+/// projection's token groups; meanwhile two strips are read into staging buffers 1 and 2 (on one chip the
+/// projection's, across chips the next batch's Q's; the projection's are then listed with its stage), their bias into
+/// the rows' outputs.
 const fn prefill_attention_outputs() -> Regions {
-    const STRIP: u32 = TT_GPT_OSS_QUERY_WIDTH * 32;
+    let strip = if SHARDS > PEERS { TT_GPT_OSS_DIM } else { TT_GPT_OSS_QUERY_WIDTH } * 32;
     let mut list = Regions::new();
     batch(&mut list);
     groups(&mut list);
@@ -630,10 +637,8 @@ const fn prefill_attention_outputs() -> Regions {
     list.add(ATTENTION_OUT_ROWS);
     list.add(region(vector(0), TT_PREFILL_VECTOR_BYTES));
     list.add(region(vector(1), TT_PREFILL_VECTOR_BYTES));
-    list.add(region(TT_BF16_STAGE_L1_ADDR + STRIP, 2 * STRIP));
-    if SHARDS <= PEERS {
-        row_outputs(&mut list);
-    }
+    list.add(region(TT_BF16_STAGE_L1_ADDR + strip, 2 * strip));
+    row_outputs(&mut list);
     list
 }
 
@@ -661,7 +666,6 @@ const fn prefill_passes() -> Regions {
     command(&mut list);
     list.add(ROUTES);
     list.add(region(TT_PREFILL_ORDER_L1_ADDR, TT_PREFILL_MAX_TOKENS * 4 * 4));
-    list.add(region(TT_PREFILL_EXPERT_END_L1_ADDR, TT_GPT_OSS_MAX_EXPERTS * 4));
     list.add(region(TT_PREFILL_BIAS_STAGE_L1_ADDR, TT_PREFILL_BIAS_STAGE_BYTES));
     let mut slot = 0;
     while slot < TT_MVMUL_ROWS_MAX {
@@ -694,7 +698,7 @@ const fn prefill_reduction() -> Regions {
 }
 
 /// Every stage's buffers, decode's then prefill's.
-const L1_MAP: [Regions; 17] = [
+const L1_MAP: [Regions; 18] = [
     Regions::of(&EMBEDDING),
     Regions::of(&ATTENTION_NORM),
     Regions::of(&ATTENTION_INPUTS),
@@ -704,7 +708,8 @@ const L1_MAP: [Regions; 17] = [
     Regions::of(&EXPERT),
     Regions::of(&FINAL_LOGITS),
     prefill_embeddings(),
-    prefill_attention_norm(),
+    prefill_attention_norm(false),
+    prefill_attention_norm(true),
     prefill_qkv(),
     prefill_attention(),
     prefill_attention_outputs(),
@@ -714,15 +719,18 @@ const L1_MAP: [Regions; 17] = [
     prefill_reduction(),
 ];
 
-// The image's limits, as symbols brisc.ld reads: the image (with .bss) ends below the matvec input, and the run-once
-// code, loaded at the matvec input, ends below the control block.
+// The image's limits, as symbols brisc.ld reads: the boot code ends at TT_PARK_END, the image (with .bss) below the
+// matvec input, and the run-once code, loaded at the matvec input, below the control block.
 #[allow(unsafe_code)] // symbols for the linker script, no code
 mod limits {
     core::arch::global_asm!(
+        ".globl TT_PARK_END",
+        ".set TT_PARK_END, {park}",
         ".globl TT_IMAGE_END",
         ".set TT_IMAGE_END, {image}",
         ".globl TT_ONCE_END",
         ".set TT_ONCE_END, {once}",
+        park = const crate::constants::TT_PARK_END,
         image = const crate::constants::TT_MVMUL_B_L1_ADDR,
         once = const crate::constants::TT_L1_SENTINEL_ADDR,
     );
@@ -737,7 +745,7 @@ const fn words(addr: u32, count: u32) -> Region {
     Region { addr, bytes: count * 4, align: 4 }
 }
 
-const CONTROL: [Region; 44] = [
+const CONTROL: [Region; 43] = [
     word(TT_L1_SENTINEL_ADDR),
     word(TT_L1_GO_ADDR),
     word(TT_L1_COMMAND_ADDR),
@@ -773,9 +781,8 @@ const CONTROL: [Region; 44] = [
     words(TT_L1_HELPER_TASK_ADDR, TT_HELPER_TASK_WORDS),
     word(TT_L1_HELPER_RUNS_ADDR),
     words(TT_L1_PREFILL_TASK_ADDR, TT_PREFILL_TASK_WORDS),
-    words(TT_L1_PREFILL_PARTNER_DONE_ADDR, TT_MAX_HELPERS),
-    word(TT_L1_HELPER_COUNT_ADDR),
-    words(TT_L1_HELPER_COORD_ADDR, TT_MAX_HELPERS),
+    words(TT_L1_PREFILL_PARTNER_DONE_ADDR, TT_HELPERS),
+    words(TT_L1_HELPER_COORD_ADDR, TT_HELPERS),
     word(TT_L1_CHAIN_UP_ADDR),
     word(TT_L1_CHAIN_DOWN_ADDR),
     word(TT_L1_CHAIN_ARRIVED_ADDR),
@@ -786,7 +793,7 @@ const CONTROL: [Region; 44] = [
 
 // constants.rs's other L1 addresses: each names a buffer, so each lies in a buffer of some stage (and across chips,
 // TT_PREFILL_PASS_STAGE_L1_ADDR too).
-const ADDRESSES: [u32; 49] = [
+const ADDRESSES: [u32; 48] = [
     TT_PCIE_STAGE_ADDR,
     TT_PCIE_EXCHANGE_ADDR,
     TT_LAYER_DESC_L1_ADDR,
@@ -834,7 +841,6 @@ const ADDRESSES: [u32; 49] = [
     TT_PREFILL_DOWN_INPUT2_L1_ADDR,
     TT_PREFILL_ROUTES_L1_ADDR,
     TT_PREFILL_ORDER_L1_ADDR,
-    TT_PREFILL_EXPERT_END_L1_ADDR,
     TT_PREFILL_BIAS_STAGE_L1_ADDR,
 ];
 
@@ -997,6 +1003,8 @@ pub mod task {
         Combine = 4,
         /// A span split's combines.
         CombineSpans = 5,
+        /// A sliding-window pass's rows.
+        Sliding = 6,
     }
 
     impl Kind {
@@ -1006,6 +1014,7 @@ pub mod task {
                 3 => Kind::Kv,
                 4 => Kind::Combine,
                 5 => Kind::CombineSpans,
+                6 => Kind::Sliding,
                 _ if word & 0xFF == 0 => Kind::PassInputs,
                 _ => Kind::PassDown,
             }
@@ -1053,6 +1062,18 @@ pub mod task {
         pub value: Vol<u32>,
     }
 
+    /// A sliding-window pass's rows on a helper: the layer, the pass's first position and batch row, and the share of
+    /// the shard's rows.
+    #[repr(C)]
+    pub struct SlidingTask {
+        pub head: Head,
+        pub layer: Vol<u32>,
+        pub first: Vol<u32>,
+        pub base: Vol<u32>,
+        pub start: Vol<u32>,
+        pub end: Vol<u32>,
+    }
+
     /// An expert pass's token groups on one helper: the expert, the rows, where its slices go in the shard's chip stage,
     /// the shard's prefill staging in DRAM, and each row's row << 2 | rank.
     #[repr(C)]
@@ -1069,10 +1090,12 @@ pub mod task {
     /// The word indices prefill_partner_send reads back (the last word filled).
     pub const KV_LAST: u32 = (core::mem::offset_of!(KvTask, value) / 4) as u32;
     pub const PASS_ROWS: u32 = (core::mem::offset_of!(PassTask, rows) / 4) as u32;
+    pub const SLIDING_LAST: u32 = (core::mem::offset_of!(SlidingTask, end) / 4) as u32;
 
     const _: () = {
         assert!(size_of::<Head>() == 12 && core::mem::offset_of!(KvTask, k_bias) == 6 * 4);
         assert!(KV_LAST == 13 && KV_LAST < TT_PREFILL_TASK_WORDS);
+        assert!(SLIDING_LAST < TT_PREFILL_TASK_WORDS);
         assert!(PASS_ROWS == 8 && size_of::<PassTask>() == TT_PREFILL_TASK_WORDS as usize * 4);
     };
 

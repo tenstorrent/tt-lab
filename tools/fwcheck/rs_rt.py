@@ -207,12 +207,6 @@ def div_ceil(a, b, site):
     return -(-a // b)
 
 
-def sat_sub(a, b):
-    if isinstance(a, Unk) or isinstance(b, Unk):
-        return UNK
-    return max(a - b, 0)
-
-
 def sat(v, lo, hi):
     if isinstance(v, Unk):
         return UNK
@@ -293,8 +287,8 @@ def fminmax(a, b, which):
         return a
     if a == b == 0:
         # Signed zeros: -0 < +0, as RISC-V's fmin.s/fmax.s order them (Rust leaves it unspecified; rustc's answers in
-        # regress/ order them the same way).
-        neg_a, neg_b = math.copysign(1.0, a) < 0, math.copysign(1.0, b) < 0
+        # regress.rs order them the same way).
+        neg_a = math.copysign(1.0, a) < 0
         if which == 'min':
             return a if neg_a else b
         return b if neg_a else a
@@ -423,11 +417,35 @@ def imap(it, f):
     return out
 
 
-def isum(it):
+def isum(it, t=None, site=None):
+    """An integer iterator's sum; with t (bits, signed), each partial sum checked as a debug build's (ovf)."""
     total = 0
     for x in it:
         total += deref(x)
+        if t is not None:
+            total = ovf(total, t, site)
     return total
+
+
+def ipow(b, e, bits, wrap):
+    """`b.pow(e)` of a `bits`-bit type: modulo 2^bits when `wrap`, else exact, or 2^bits (out of range of every
+    `bits`-bit type, for ovf) once |b| >= 2 and e > bits, without computing the power."""
+    if isinstance(b, Unk) or isinstance(e, Unk):
+        return UNK
+    if wrap:
+        return pow(b, e, 1 << bits)
+    if abs(b) <= 1 or e <= bits:
+        return b**e
+    return 1 << bits
+
+
+def clamp(v, lo, hi, site):
+    """Ord::clamp: a panic when lo > hi, whatever the overflow checks."""
+    if isinstance(v, Unk) or isinstance(lo, Unk) or isinstance(hi, Unk):
+        return UNK
+    if lo > hi:
+        raise FirmwareError(site, f'clamp with min {lo} > max {hi} (Rust panics)')
+    return min(max(v, lo), hi)
 
 
 def map_array(a, f):

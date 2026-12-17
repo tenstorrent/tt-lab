@@ -19,8 +19,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::constants::{TT_GPT_OSS_VOCAB, TT_HELPER_RUNS_DEFAULT, TT_MAX_HELPERS, TT_MAX_SHARDS};
-use crate::tt_backend::{IdleTiles, Mesh};
+use crate::constants::{
+    TT_BOOT_SOFT_RESET_ADDR, TT_GPT_OSS_VOCAB, TT_HELPER_RUNS_DEFAULT, TT_HELPERS, TT_L1_ARC_FW_SCRATCH_ADDR,
+    TT_L1_ARC_FW_SCRATCH_SIZE, TT_MAX_SHARDS, TT_PARK_END,
+};
+use crate::tt_backend::{BRISC_RESET, IdleTiles, Mesh};
 
 const MAX_CHIPS: usize = 4;
 const TILES_PER_CHIP: usize = TT_MAX_SHARDS as usize;
@@ -41,6 +44,9 @@ const LOGITS_BYTES: u64 = TT_GPT_OSS_VOCAB as u64 * 4;
 // A RISC's soft reset register and the bits that hold all of a tile's RISCs in reset.
 const SOFT_RESET_ADDR: u64 = 0xFFB1_21B0;
 const ALL_RISCV_RESET_BITS: u64 = 0x47800;
+// An idle tile's first L1 byte for data: past the image's boot code start_idle writes there.
+const IDLE_L1_FREE: u32 = 0x1000;
+const _: () = assert!(TT_PARK_END + 4 <= IDLE_L1_FREE);
 
 /// The open platform: whether it is silicon, its chips and their BARs.
 struct Info {
@@ -101,6 +107,8 @@ struct Platform {
     embedding: AtomicPtr<u8>,
     embedding_bytes: AtomicU64,
     logits: AtomicPtr<u8>,
+    // The tiles no shard or helper uses (idle_tiles'), each chip's.
+    idle: OnceLock<[Vec<u32>; MAX_CHIPS]>,
 }
 
 static PLATFORM: AtomicPtr<Platform> = AtomicPtr::new(core::ptr::null_mut());
@@ -160,6 +168,7 @@ fn new_platform(silicon: bool) -> Box<Platform> {
         embedding: AtomicPtr::new(core::ptr::null_mut()),
         embedding_bytes: AtomicU64::new(0),
         logits: AtomicPtr::new(core::ptr::null_mut()),
+        idle: OnceLock::new(),
     })
 }
 
@@ -282,6 +291,7 @@ const IOCTL_QUERY_MAPPINGS: u64 = 0xFA02;
 const IOCTL_GET_DRIVER_INFO: u64 = 0xFA05;
 const IOCTL_PIN_PAGES: u64 = 0xFA07;
 const IOCTL_MAP_PEER_BAR: u64 = 0xFA09;
+const IOCTL_ALLOCATE_TLB: u64 = 0xFA0B;
 const IOCTL_SET_NOC_CLEANUP: u64 = 0xFA0E;
 const IOCTL_SET_POWER_STATE: u64 = 0xFA0F;
 const MAPPING_UNUSED: u32 = 0;
@@ -367,6 +377,18 @@ struct MapPeerBar {
 
 #[repr(C)]
 #[derive(Default)]
+struct AllocateTlb {
+    size: u64,
+    reserved: u64,
+    id: u32,
+    reserved0: u32,
+    mmap_offset_uc: u64,
+    mmap_offset_wc: u64,
+    reserved1: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct NocCleanup {
     argsz: u32,
     flags: u32,
@@ -386,6 +408,7 @@ const _: () = assert!(
         && size_of::<QueryMappings>() == 8 + 24 * MAPPING_COUNT
         && size_of::<PinPages>() == 32
         && size_of::<MapPeerBar>() == 40
+        && size_of::<AllocateTlb>() == 48
         && size_of::<NocCleanup>() == 32
 );
 
@@ -394,6 +417,39 @@ fn kmd<T>(file: &File, request: u64, arg: &mut T) -> std::io::Result<()> {
     // SAFETY: `arg` is the structure `request` takes, live for the call.
     if unsafe { ioctl(file.as_raw_fd(), request, arg as *mut T as *mut c_void) } < 0 {
         return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+// A chip's four power features, each raised by its flag and lowered without it: the maximum AI clock (or the
+// minimum), the DRAM PHYs awake (or powered down), Tensix enabled and L2CPU enabled (or clock gated). Full power is the
+// first three: tt-lab never uses the L2CPU.
+const POWER_FULL: u16 = 0x7;
+const POWER_REST: u16 = 0;
+
+/// This file's power request for its chip: the four flags, no settings.
+fn set_power(file: &File, flags: u16) -> Result<(), String> {
+    let mut power = PowerState { argsz: 40, validity: 4, power_flags: flags, ..Default::default() };
+    kmd(file, IOCTL_SET_POWER_STATE, &mut power).map_err(|e| os_error("SET_POWER_STATE ioctl failed", e))
+}
+
+/// Silicon: every chip at its lowest power, for when no RISC of it is running: the minimum AI clock, Tensix and
+/// L2CPU clock gated, the DRAM PHYs powered down. L1 and DRAM keep their contents. The reset on close of `mesh`'s shard
+/// 0 tile is cleared meanwhile, since it would write a gated tile. The simulator has no power states.
+pub fn rest(mesh: &Mesh) -> Result<(), String> {
+    for (chip, device) in platform().devices.iter().enumerate() {
+        reset_cleanup(&device.file, mesh.worker(chip, 0), false).map_err(|e| os_error("SET_NOC_CLEANUP failed", e))?;
+        set_power(&device.file, POWER_REST)?;
+    }
+    Ok(())
+}
+
+/// Silicon: every chip back at full power after `rest`, its reset on close armed again. The request returns before
+/// the AI clock is back at its maximum (it ramps), so the first commands after it take longer.
+pub fn wake(mesh: &Mesh) -> Result<(), String> {
+    for (chip, device) in platform().devices.iter().enumerate() {
+        set_power(&device.file, POWER_FULL)?;
+        reset_cleanup(&device.file, mesh.worker(chip, 0), true).map_err(|e| os_error("SET_NOC_CLEANUP failed", e))?;
     }
     Ok(())
 }
@@ -429,9 +485,18 @@ fn open_device(id: u32) -> Result<Device, String> {
     if device.device_id != 0xb140 {
         return Err("unsupported PCI device id; only Blackhole is supported by --device".into());
     }
-    // Maximum AI clock, the DRAM PHYs awake, Tensix and L2CPU enabled: four flags, no settings.
-    let mut power = PowerState { argsz: 40, validity: 4, power_flags: 0xF, ..Default::default() };
-    kmd(&file, IOCTL_SET_POWER_STATE, &mut power).map_err(|e| os_error("SET_POWER_STATE ioctl failed", e))?;
+    set_power(&file, POWER_FULL)?;
+    // Every TLB window tt-lab configures, allocated to this file: the driver's record of the windows it uses. The
+    // fixed layout needs each at its own number.
+    let bar4_tlbs = BAR4_FIRST_TLB..BAR4_FIRST_TLB + CHANNEL_COORDS.len() as u32;
+    for tlb in (0..BAR0_TLBS).chain(bar4_tlbs) {
+        let size = if tlb < BAR4_FIRST_TLB { WINDOW_BYTES } else { DRAM_WINDOW_BYTES };
+        let mut allocate = AllocateTlb { size, ..Default::default() };
+        kmd(&file, IOCTL_ALLOCATE_TLB, &mut allocate).map_err(|e| os_error("ALLOCATE_TLB ioctl failed", e))?;
+        if allocate.id != tlb {
+            return Err(format!("the driver gave TLB window {} for {tlb}", allocate.id));
+        }
+    }
     let mut query = QueryMappings { output_mapping_count: MAPPING_COUNT as u32, ..Default::default() };
     kmd(&file, IOCTL_QUERY_MAPPINGS, &mut query).map_err(|e| os_error("QUERY_MAPPINGS ioctl failed", e))?;
     let find = |id| query.mappings.iter().rev().find(|m| m.mapping_id != MAPPING_UNUSED && m.mapping_id == id);
@@ -501,18 +566,23 @@ fn require_direct_dma(address: u64, bytes: u64) -> Result<(), String> {
 /// Silicon: the driver holds every RISC of the tile at `coord` (x | y << 6) of `chip` in reset once the chip's file
 /// closes, however the process ends (a warning if the driver can't).
 pub fn reset_on_close(chip: usize, coord: u32) {
+    if let Err(e) = reset_cleanup(&platform().devices[chip].file, coord, true) {
+        eprintln!("{}", os_error(&format!("warning: could not arm shard 0 reset on close for chip {chip}"), e));
+    }
+}
+
+/// The driver's write on `file`'s close that holds every RISC of the tile at `coord` in reset, armed or cleared.
+fn reset_cleanup(file: &File, coord: u32, enabled: bool) -> std::io::Result<()> {
     let mut cleanup = NocCleanup {
         argsz: 32,
-        enabled: 1,
+        enabled: enabled.into(),
         x: (coord & 63) as u8,
         y: (coord >> 6) as u8,
         addr: SOFT_RESET_ADDR,
         data: ALL_RISCV_RESET_BITS,
         ..Default::default()
     };
-    if let Err(e) = kmd(&platform().devices[chip].file, IOCTL_SET_NOC_CLEANUP, &mut cleanup) {
-        eprintln!("{}", os_error(&format!("warning: could not arm shard 0 reset on close for chip {chip}"), e));
-    }
+    kmd(file, IOCTL_SET_NOC_CLEANUP, &mut cleanup)
 }
 
 /// Silicon: `buffer` pinned for `chip`'s DMA; its address for the chip, or the message if refused.
@@ -892,6 +962,39 @@ pub fn read_l1(shard: usize, addr: u32, out: &mut [u8]) -> Result<(), String> {
     bar_read_into(l1_addr(shard, 0, addr), out)
 }
 
+/// Every idle tile started on `image`'s boot code (its bytes below TT_PARK_END, around the ARC firmware's scratch, with
+/// TT_BOOT_SOFT_RESET_ADDR's value, and a zero word at TT_PARK_END), BRISC let go: it parks the TRISCs, then waits or
+/// holds itself (every RISC held again by stop_idle). The tiles' L1 from IDLE_L1_FREE is left alone.
+pub fn start_idle(image: &[u8]) {
+    let Some(idle) = platform().idle.get() else { return };
+    let scratch_end = (TT_L1_ARC_FW_SCRATCH_ADDR + TT_L1_ARC_FW_SCRATCH_SIZE) as usize;
+    let mut boot = image[..TT_L1_ARC_FW_SCRATCH_ADDR as usize].to_vec();
+    let soft_reset = if silicon() { 0x40000u32 } else { 0x40800 }; // under ttsim BRISC holds itself
+    boot[TT_BOOT_SOFT_RESET_ADDR as usize..][..4].copy_from_slice(&soft_reset.to_le_bytes());
+    for (chip, tiles) in idle.iter().enumerate() {
+        for &coord in tiles {
+            let started = (|| {
+                write_idle_reset(chip, coord, ALL_RISCV_RESET_BITS)?;
+                write_idle_l1(chip, coord, 0, &boot)?;
+                write_idle_l1(chip, coord, scratch_end as u32, &image[scratch_end..TT_PARK_END as usize])?;
+                write_idle_l1(chip, coord, TT_PARK_END, &[0; 4])?;
+                write_idle_reset(chip, coord, ALL_RISCV_RESET_BITS & !u64::from(BRISC_RESET))
+            })();
+            assert!(started.is_ok());
+        }
+    }
+}
+
+/// Every RISC of every idle tile back in reset, each reset landed.
+pub fn stop_idle() {
+    let Some(idle) = platform().idle.get() else { return };
+    for (chip, tiles) in idle.iter().enumerate() {
+        for &coord in tiles {
+            assert!(write_idle_reset(chip, coord, ALL_RISCV_RESET_BITS).is_ok());
+        }
+    }
+}
+
 /// `bytes` to an idle tile's L1 at `addr`, read back through the window so they have landed (writes through one
 /// window can land out of order, and a read is answered only after them).
 pub fn write_idle_l1(chip: usize, coord: u32, addr: u32, bytes: &[u8]) -> Result<(), String> {
@@ -899,6 +1002,14 @@ pub fn write_idle_l1(chip: usize, coord: u32, addr: u32, bytes: &[u8]) -> Result
     let at = bar0(chip)? + u64::from(SCRATCH_WINDOW) * WINDOW_BYTES + u64::from(addr);
     bar_write(at, bytes)?;
     bar_read(at).map(|_| ())
+}
+
+/// A tile's soft reset register through scratch window 1, set to `value` and read back so it has landed.
+fn write_idle_reset(chip: usize, coord: u32, value: u64) -> Result<(), String> {
+    configure_window(chip, SCRATCH_WINDOW + 1, coord, REG_WINDOW_BASE)?;
+    let reset = bar0(chip)? + u64::from(SCRATCH_WINDOW + 1) * WINDOW_BYTES + SOFT_RESET_ADDR - REG_WINDOW_BASE;
+    bar_write(reset, &(value as u32).to_le_bytes())?;
+    bar_read(reset).map(|_| ())
 }
 
 /// The unharvested Tensix tiles no shard or helper of `mesh` uses, each chip's (TTLAB_EXTRA_HARVEST's columns
@@ -933,15 +1044,12 @@ pub fn idle_tiles(mesh: &Mesh) -> Result<IdleTiles, String> {
                 if skip {
                     continue;
                 }
-                configure_window(chip, SCRATCH_WINDOW + 1, coord, REG_WINDOW_BASE)?;
-                let window = bar0(chip)? + u64::from(SCRATCH_WINDOW + 1) * WINDOW_BYTES;
-                let reset = window + SOFT_RESET_ADDR - REG_WINDOW_BASE;
-                bar_write(reset, &(ALL_RISCV_RESET_BITS as u32).to_le_bytes())?;
-                bar_read(reset)?;
-                idle.tiles[chip].push((coord, 0x1000)); // past the ARC firmware's scratch
+                write_idle_reset(chip, coord, ALL_RISCV_RESET_BITS)?;
+                idle.tiles[chip].push((coord, IDLE_L1_FREE));
             }
         }
     }
+    let _ = platform().idle.set(idle.tiles.each_ref().map(|tiles| tiles.iter().map(|&(coord, _)| coord).collect()));
     let chips = mesh.chips;
     eprintln!(
         "layout: {chips} chip{}, {peers} worker tiles a chip with {} helper tiles each, {} idle tiles on chip 0",
@@ -996,9 +1104,11 @@ const fn shards_hold() -> bool {
 const _: () = assert!(shards_hold());
 
 const BAR4_FIRST_TLB: u32 = 202;
-/// Helpers a shard: each takes two BAR0 windows a local shard past the idle tiles', below BAR4's.
+/// Helpers a shard at most: each takes two BAR0 windows a local shard past the idle tiles', below BAR4's.
 const MAX_HELPERS: usize = (BAR4_FIRST_TLB as usize - PARTNER_WINDOW as usize) / (2 * TILES_PER_CHIP);
-const _: () = assert!(MAX_HELPERS <= TT_MAX_HELPERS as usize);
+const _: () = assert!(TT_HELPERS as usize <= MAX_HELPERS);
+/// The BAR0 windows in use: the shards', the two idle tiles' and the helpers'.
+const BAR0_TLBS: u32 = PARTNER_WINDOW as u32 + 2 * (TT_HELPERS * TILES_PER_CHIP as u32);
 /// The physical Tensix columns.
 const COLUMNS: [u32; 14] = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16];
 
@@ -1011,12 +1121,9 @@ fn env_number(name: &str, default: u32, range: std::ops::RangeInclusive<u32>) ->
     }
 }
 
-/// Helper tiles a shard (7: 64 tiles a chip, or TTLAB_HELPERS) and their threshold in runs (TT_L1_HELPER_RUNS_ADDR:
-/// TT_HELPER_RUNS_DEFAULT, or TTLAB_HELPER_RUNS).
-pub fn helpers() -> Result<(usize, u32), String> {
-    let count = env_number("TTLAB_HELPERS", 7, 1..=MAX_HELPERS as u32)?;
-    let runs = env_number("TTLAB_HELPER_RUNS", TT_HELPER_RUNS_DEFAULT, 1..=1024)?;
-    Ok((count as usize, runs))
+/// The helpers' threshold in runs (TT_L1_HELPER_RUNS_ADDR: TT_HELPER_RUNS_DEFAULT, or TTLAB_HELPER_RUNS).
+pub fn helper_runs() -> Result<u32, String> {
+    env_number("TTLAB_HELPER_RUNS", TT_HELPER_RUNS_DEFAULT, 1..=1024)
 }
 
 /// Physical Tensix columns of `chip` to treat as harvested on top of the firmware's mask: TTLAB_EXTRA_HARVEST,
@@ -1166,20 +1273,19 @@ fn place_workers(mesh: &mut Mesh) -> Result<(), String> {
 /// The open platform's tiles placed for `shards` shards (8 a chip; a valid count): the windows set up, the placement
 /// as tt_backend.rs takes it.
 pub fn place(shards: usize) -> Result<Mesh, String> {
-    let (helpers, helper_runs) = helpers()?;
     let info = &platform().info;
     let chips = shards / TILES_PER_CHIP;
     let mut mesh = Mesh {
         shards,
         chips,
-        helpers,
-        helper_runs,
+        helpers: TT_HELPERS as usize,
+        helper_runs: helper_runs()?,
         rows: SHARD_ROWS,
         channel_coords: CHANNEL_COORDS,
         shard_channels: SHARD_CHANNELS,
         shard_endpoints: SHARD_ENDPOINTS,
         worker_columns: [1; MAX_CHIPS],
-        helper_columns: [[0; TT_MAX_HELPERS as usize]; MAX_CHIPS],
+        helper_columns: [[0; TT_HELPERS as usize]; MAX_CHIPS],
         peer_bars: info.peer_bars,
     };
     configure_tile_windows(&mesh)?;

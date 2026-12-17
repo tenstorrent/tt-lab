@@ -4,7 +4,7 @@
 
 """Static check of the Rust firmware's cross-tile protocols, replayed from its source (Python 3.12+, stdlib only).
 
-Usage: python3 fwcheck.py --src SRC --gen GEN [--quick] [--image NAME] [--only TEXT]
+Usage: python3 fwcheck.py --src SRC --gen GEN [--image NAME] [--only TEXT]
   SRC: the crate's src directory (src/fw); GEN: its generated modules (_out/fw/gen).
 
 The checker is three parts: the Rust-subset front end (rs_parse.py, rs_compile.py, rs_rt.py), the replay engine and

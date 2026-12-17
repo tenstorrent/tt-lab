@@ -11,6 +11,13 @@
 #![allow(dead_code, clippy::identity_op)]
 use crate::hw::Instruction;
 
+/// A field's value, checked to fit its `bits` (a word built in a constant fails to compile; one built at run time
+/// stops the core): an overflowing value would spill into the next field, or be dropped by the hardware.
+const fn field(value: u32, bits: u32) -> u32 {
+    assert!(value < 1 << bits, "an instruction field's value overflows the field");
+    value
+}
+
 const fn op(opcode: u32, params: u32) -> u32 {
     (opcode << 24) + params
 }
@@ -261,7 +268,7 @@ pub struct SetAdc {
 
 impl SetAdc {
     pub const fn word(self) -> u32 {
-        op(0x50, (self.adcs << 21) + ((self.channel as u32) << 20) + ((self.dim as u32) << 18) + self.value)
+        op(0x50, (self.adcs << 21) + ((self.channel as u32) << 20) + ((self.dim as u32) << 18) + field(self.value, 16))
     }
 }
 
@@ -282,7 +289,7 @@ pub struct SetAdcXx {
 
 impl SetAdcXx {
     pub const fn word(self) -> u32 {
-        op(0x5e, (self.adcs << 21) + (self.x_end << 10) + self.x_start)
+        op(0x5e, (self.adcs << 21) + (field(self.x_end, 10) << 10) + field(self.x_start, 10))
     }
 }
 
@@ -416,7 +423,7 @@ pub struct SetC16 {
 
 impl SetC16 {
     pub const fn word(self) -> u32 {
-        op(0xb2, (self.reg << 16) + self.value)
+        op(0xb2, (field(self.reg, 8) << 16) + field(self.value, 16))
     }
 }
 
@@ -436,7 +443,7 @@ pub struct SetDmaReg {
 
 impl SetDmaReg {
     pub const fn word(self) -> u32 {
-        op(0x45, (self.value << 8) + self.half_reg)
+        op(0x45, (field(self.value, 16) << 8) + field(self.half_reg, 7))
     }
 }
 
@@ -457,7 +464,7 @@ pub struct WrCfg {
 
 impl WrCfg {
     pub const fn word(self) -> u32 {
-        op(0xb0, (self.gpr << 16) + ((self.wr128b as u32) << 15) + self.cfg_reg)
+        op(0xb0, (field(self.gpr, 6) << 16) + ((self.wr128b as u32) << 15) + field(self.cfg_reg, 15))
     }
 }
 
@@ -1143,5 +1150,84 @@ impl Instruction for SfpNop {
     #[inline(always)]
     fn word(self) -> u32 {
         SfpNop::word(self)
+    }
+}
+
+/// PACR with the supported fields only.
+#[derive(Clone, Copy)]
+pub struct Pacr {
+    pub addr_mod: u32, // the packer AddrMod (set_pack_addr_mod)
+    pub strided: bool, // DstAccessMode: read interfaces read rows 8 apart
+    pub rows: u32,     // ReadIntfSel: which of the group's four Dst rows to read; 0 reads all four
+    pub last: bool,
+}
+
+impl Pacr {
+    pub const ALL: Pacr = Pacr { addr_mod: 0, strided: false, rows: 0, last: false };
+
+    pub const fn word(self) -> u32 {
+        // ReadIntfSel values other than 0, 0b0001, 0b0011, 0b0101, 0b0111, 0b1010 and 0b1111 are
+        // UnsupportedFunctionality (checked when the word is a constant).
+        assert!(self.rows <= 15 && (0x84ABu32 >> self.rows) & 1 == 1 && self.addr_mod <= 3);
+        self.fields(self.rows)
+    }
+
+    /// The same PACR with a run-time row mask, unchecked.
+    #[inline(always)]
+    pub const fn with_rows(self, rows: u32) -> PacrRows {
+        PacrRows(self.fields(rows))
+    }
+
+    const fn fields(self, rows: u32) -> u32 {
+        PacrFields {
+            cfg_context: 0,
+            row_pad_zero: 0,
+            dst_access_mode: self.strided as u32,
+            addr_mode: self.addr_mod,
+            addr_cnt_context: 0,
+            zero_write: 0,
+            read_intf_sel: rows,
+            ovrd_thread_id: 0,
+            concat: 0,
+            ctxt_ctrl: 0,
+            flush: 0,
+            last: self.last as u32,
+        }
+        .word()
+    }
+}
+
+impl Instruction for Pacr {
+    #[inline(always)]
+    fn word(self) -> u32 {
+        Pacr::word(self)
+    }
+}
+
+/// A PACR with a run-time row mask (Pacr::with_rows).
+#[derive(Clone, Copy)]
+pub struct PacrRows(u32);
+
+impl Instruction for PacrRows {
+    #[inline(always)]
+    fn word(self) -> u32 {
+        self.0
+    }
+}
+
+/// ADDR_MOD_PACK_SEC: how a PACR with an AddrMod advances the packer's source (Dst) and destination Y.
+#[derive(Clone, Copy)]
+pub struct PackAddrMod {
+    pub ysrc_incr: u32,
+    pub ysrc_clear: bool, // clears source Y and its carry register
+    pub ydst_incr: u32,
+}
+
+impl PackAddrMod {
+    pub const NONE: PackAddrMod = PackAddrMod { ysrc_incr: 0, ysrc_clear: false, ydst_incr: 0 };
+
+    pub const fn setc16(self, index: u32) -> SetC16 {
+        assert!(index <= 3 && self.ysrc_incr <= 15 && self.ydst_incr <= 15);
+        SetC16 { reg: 37 + index, value: self.ysrc_incr + ((self.ysrc_clear as u32) << 5) + (self.ydst_incr << 6) }
     }
 }

@@ -6,13 +6,12 @@
 //!   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
 //!   | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
 //!   | \p{N}{1,3} | ' ?[^\s\p{L}\p{N}]+[\r\n/]*' | \s*[\r\n]+ | \s+(?!\S) | \s+
-//! matched alternative by alternative at each position, as a backtracking regex engine matches it; the split
-//! allocates nothing (the caller gives a character buffer as long as the text). Then byte-level BPE merges each
-//! word's bytes into tokens (Bpe).
+//! matched alternative by alternative at each position, as a backtracking regex engine matches it, over the text's
+//! characters decoded once. Then byte-level BPE merges each word's bytes into tokens (Bpe).
 
 use crate::json::{self, Error, Value};
 use core::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BinaryHeap, HashMap};
 
 /// A character's Unicode class, as far as the pattern tells them apart.
 const OTHER: u8 = 0;
@@ -263,7 +262,7 @@ struct Merge {
 /// Byte-level BPE: each byte's token and the merges by pair (left << 32 | right).
 struct Bpe {
     byte_tokens: [u32; 256],
-    merges: BTreeMap<u64, Merge>,
+    merges: HashMap<u64, Merge>,
     count: u32,
 }
 
@@ -282,7 +281,7 @@ fn pair(left: u32, right: u32) -> u64 {
 
 impl Bpe {
     fn new(byte_tokens: &[u32; 256]) -> Bpe {
-        Bpe { byte_tokens: *byte_tokens, merges: BTreeMap::new(), count: 0 }
+        Bpe { byte_tokens: *byte_tokens, merges: HashMap::new(), count: 0 }
     }
 
     /// Merges are added in rank order; a pair already added keeps its first merge.
@@ -375,7 +374,7 @@ fn utf8(codepoint: u32) -> Vec<u8> {
 pub struct Tokenizer {
     tokens: Vec<Vec<u8>>,
     types: Vec<i32>,
-    ids: BTreeMap<Vec<u8>, u32>,
+    ids: HashMap<Vec<u8>, u32>,
     special_by_byte: Vec<Vec<usize>>,
     byte_decoder: [Option<u8>; 512],
     bpe: Bpe,
@@ -432,7 +431,7 @@ impl Tokenizer {
             }
         }
 
-        let mut ids = BTreeMap::new();
+        let mut ids = HashMap::new();
         let mut special = Vec::new();
         for (id, token) in tokens.iter().enumerate() {
             ids.entry(token.clone()).or_insert(id as u32);

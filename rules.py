@@ -89,7 +89,12 @@ def rules(ctx):
     rust('_out/tt-lab', host_inputs,
          [*host_opts, '--crate-type', 'bin', *link_args(['-ldl']), *host_link, 'src/host/main.rs'])
 
-    ctx.rule(':build', ['_out/tt-lab', '_out/host/test/tt_lab'])
+    # bh-reset (docs/tools.md), a program of its own: one file, no code shared with tt-lab.
+    rust('_out/bh-reset', 'tools/bh_reset.rs',
+         ['--edition=2024', '-C', 'opt-level=2', '-C', 'panic=abort', '-C', 'strip=debuginfo', '-C', 'embed-bitcode=no',
+          '--crate-type', 'bin', '--crate-name', 'bh_reset', *host_link, 'tools/bh_reset.rs'])
+
+    ctx.rule(':build', ['_out/tt-lab', '_out/host/test/tt_lab', '_out/bh-reset'])
 
     # A test step: the shell command CMD, its output in _out/NAME.log, printed only when it fails; _out/NAME.stamp marks
     # a pass.
@@ -105,19 +110,22 @@ def rules(ctx):
     test('router-test', ['tools/test_router_top4.py'], 'python3 tools/test_router_top4.py')
     test('ab-test', ['tools/ab.py'], 'python3 tools/ab.py --self-test')
     # The firmware's cross-tile protocols, replayed from its source (tools/fwcheck; docs/tools.md), on every image's
-    # mapping with one and seven helpers; then the checker's own planted bugs and its regression cases.
+    # mapping; then the checker's own planted bugs and its regression cases.
     fwcheck = [f'tools/fwcheck/{f}.py' for f in ('fwcheck', 'host_model', 'engine', 'rs_parse', 'rs_compile', 'rs_rt',
-                                                 'test_fwcheck', 'regress', 'rs_run')]
+                                                 'test_fwcheck', 'rs_run')] + ['tools/fwcheck/regress.rs']
     host_rs = [f'src/host/{f}.rs' for f in ('main', 'platform', 'tt_backend')]  # host_model.HOST_PROTOCOL_FILES
     test('fwcheck', [*fwcheck, *host_rs, *[f'_out/fw/{name}/libbrisc.a' for name in brisc_images]],
-         'python3 tools/fwcheck/fwcheck.py --src src/fw --gen _out/fw/gen --host src/host --quick && '
-         'python3 tools/fwcheck/test_fwcheck.py src/fw _out/fw/gen src/host && '
-         'python3 tools/fwcheck/regress.py --checker tools/fwcheck')
+         'python3 tools/fwcheck/fwcheck.py --src src/fw --gen _out/fw/gen --host src/host && '
+         'python3 tools/fwcheck/test_fwcheck.py src/fw _out/fw/gen src/host')
     # The Rust's formatting: the toolchain's rustfmt with rustfmt.toml, from the crate roots (rustfmt follows their
-    # modules; the generated sfpu.rs is #[rustfmt::skip]). The depfile lists the files it read.
-    test('rustfmt', ['rustfmt.toml', 'src/fw/lib.rs', 'src/host/main.rs'],
-         f"{ctx.shlex.quote(f'{rust_path}/bin/rustfmt')} --check src/fw/lib.rs src/host/main.rs && "
-         "{ printf '_out/rustfmt.stamp:'; printf ' %s' src/fw/*.rs src/host/*.rs; echo; } > _out/rustfmt.d",
+    # modules; the generated sfpu.rs is #[rustfmt::skip]), and fwcheck's regression cases, a file no crate includes.
+    # The depfile lists the files it read.
+    test('rustfmt', ['rustfmt.toml', 'src/fw/lib.rs', 'src/host/main.rs', 'tools/bh_reset.rs',
+                     'tools/fwcheck/regress.rs'],
+         f"{ctx.shlex.quote(f'{rust_path}/bin/rustfmt')} --check src/fw/lib.rs src/host/main.rs tools/bh_reset.rs "
+         "tools/fwcheck/regress.rs && "
+         "{ printf '_out/rustfmt.stamp:'; printf ' %s' src/fw/*.rs src/host/*.rs tools/bh_reset.rs "
+         "tools/fwcheck/regress.rs; echo; } > _out/rustfmt.d",
          depfile='_out/rustfmt.d')
     ctx.rule(':test', tests)
 

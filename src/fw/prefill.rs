@@ -7,18 +7,18 @@
 //! layer reads the cache rows the tokens before it wrote in that layer, as it would in order, and each row's values
 //! are exactly decode's for its token.
 use crate::attention::{
-    self, AttentionShard, FULL_CACHE_MASK, KEY_TILES, KvCache, PassScope, RING_CACHE_MASK, Sinks, prefill_helpers,
-    prefill_partner_send, prefill_partner_wait, prefill_partner_words,
+    self, AttentionShard, FULL_CACHE_MASK, KEY_TILES, KvCache, PassScope, RING_CACHE_MASK, Sinks, prefill_partner_send,
+    prefill_partner_wait, prefill_partner_words,
 };
 use crate::constants::*;
 use crate::gpt_oss::{first_token, is_sliding};
-use crate::hw::{At, Rows, bf16_to_f32, fence, rd16, rd32, rem};
+use crate::hw::{At, Rows, bf16_to_f32, div, fence, rd16, rd32, rem};
 use crate::matvec::groups::{self, Chain, Tokens};
 
 const ROWS_MAX: usize = BATCH_ROWS as usize; // a batch's rows (an attention pass's: TT_MVMUL_ROWS_MAX)
 use crate::gpt_oss::norm::rms_norm_to_bf16;
 use crate::isa::*;
-use crate::layout::task::{self, Kind, KvTask};
+use crate::layout::task::{self, Kind, KvTask, SlidingTask};
 use crate::layout::{
     self, BATCH_ROWS, GROUPS, INPUT_BYTES, KEY_ROW_BYTES, KV_BLOCKS, LayerDesc, OUTPUT_GROUPS, PIECE_HEADS, PIECES,
     PREFILL, QUERY_ROW_BYTES, VALUE_ROW_BYTES, key_f32, kv, moe_input, norm, row_output, value, value_row,
@@ -134,8 +134,8 @@ fn norm_post(rows: u32, token: Option<u32>) -> bool {
 }
 
 /// The norms of slots first..end (BF16, into moe_input). Posted, each row is normalized by its owner alone, which
-/// then sends the output to the other local peers, and with `barrier` (the batch's last group) waits for theirs
-/// (without, its sends are acked before the last group's barrier); otherwise every peer takes part in every row's.
+/// then sends the output to the other local peers unwaited; with `barrier` (the batch's last group) every peer's
+/// sends have landed once it passes; otherwise every peer takes part in every row's.
 fn norm_group(weight: Dram, first: u32, end: u32, posted: bool, barrier: bool) {
     if !posted {
         let owned = residual_first(mesh::shard_index(), SHARDS) * 4;
@@ -167,11 +167,11 @@ fn norm_group(weight: Dram, first: u32, end: u32, posted: bool, barrier: bool) {
             norm::weight(row),
         );
     }
-    if barrier {
-        mesh::group_range(moe_input(row), 0, if owner { INPUT_BYTES } else { 0 }, 0, PEERS);
-    } else if owner {
+    if owner {
         mesh::group_send(moe_input(row), 0, INPUT_BYTES, 0, PEERS);
-        mesh::peer_writes_wait();
+    }
+    if barrier {
+        mesh::group_barrier(0, PEERS);
     }
 }
 
@@ -476,34 +476,86 @@ fn attention_inputs(
     }
 }
 
+/// A sliding pass's second copy of the ring, past the first in the chunk buffers.
+const RING_COPY: u32 = TT_GPT_OSS_SLIDING_WINDOW * TT_ATTENTION_CACHE_ROW_BYTES;
+const _: () = assert!(2 * RING_COPY <= TT_ATTENTION_SCORE_CHUNK_TOKENS * TT_ATTENTION_CACHE_ROW_BYTES);
+
 /// Attention in a sliding-window layer for an attention pass's `count` rows at positions `first`.. (the batch's from
 /// row `base`; their inputs as for attention_inputs); each row's output slice (this shard's heads) to its slot at
-/// TT_PREFILL_ATTENTION_OUT_L1_ADDR (the pass's rows from slot 0).
+/// TT_PREFILL_ATTENTION_OUT_L1_ADDR (the pass's rows from slot 0). Row r is attended by shard r % kv_group; its rows
+/// are split over it and its helpers (sliding_rows), the shard first.
 #[inline(never)]
 fn sliding_attention(desc: &LayerDesc, sinks: Sinks, layer: u32, first: u32, count: u32, base: u32, query: u32) {
     let a = AttentionShard::get();
-    let attended = a.query_slice();
+    let rows = div(count + a.kv_group - 1 - a.piece, a.kv_group);
+    let tiles = 1 + TT_HELPERS;
+    let share = |tile: u32| div(tile * rows + tiles - 1, tiles);
     // The ring is read into L1 once, before any of the rows' writes (the inputs' gather waits for the whole KV head
-    // group). Row r is attended by shard r % kv_group, which brings the ring's copy up to row r from the rows' keys
-    // and values (kv), as the ring is when the row attends it token by token.
+    // group), and when helpers get rows, again past it (RING_COPY on), for them to copy.
     let cache = KvCache::of(desc);
     let ring_blocks = TT_GPT_OSS_SLIDING_WINDOW / TT_ATTENTION_BLOCK_TOKENS;
-    let ring = Dram { coord: noc::own_coord(), addr: TT_ATTENTION_KEY_CHUNK_L1_ADDR };
-    let ring_values = TT_ATTENTION_VALUE_CHUNK_L1_ADDR - TT_ATTENTION_KEY_CHUNK_L1_ADDR;
-    attention::load_blocks(&cache, 0, 0, 0, ring_blocks, TT_ATTENTION_KEY_CHUNK_L1_ADDR, id::BLOCKING);
-    attention::load_blocks(&cache, cache.value_offset, 0, 0, ring_blocks, TT_ATTENTION_VALUE_CHUNK_L1_ADDR, id::SECOND);
+    let copies: u32 = if share(1) < rows { 2 } else { 1 };
+    for copy in 0..copies {
+        let keys = TT_ATTENTION_KEY_CHUNK_L1_ADDR + copy * RING_COPY;
+        attention::load_blocks(&cache, 0, 0, 0, ring_blocks, keys, id::BLOCKING);
+        let values = TT_ATTENTION_VALUE_CHUNK_L1_ADDR + copy * RING_COPY;
+        attention::load_blocks(&cache, cache.value_offset, 0, 0, ring_blocks, values, id::SECOND);
+    }
     noc::wait_id(id::BLOCKING, 0);
     sinks.wait(); // and the ring's values, read under the same ID
     attention_inputs(desc, RING_CACHE_MASK, first, count, base, query, &a, true);
     fence(); // BRISC reads the sinks in the pass
+    let mut upper = [0u32; TT_HELPERS as usize];
+    for (helper, sequence) in (0..TT_HELPERS).zip(&mut upper) {
+        *sequence = partner_sliding_post(desc, layer, first, base, share(1 + helper), share(2 + helper), helper);
+    }
+    sliding_rows(desc, layer, first, base, 0, share(1), noc::column(noc::own_coord()));
+    for helper in 0..TT_HELPERS {
+        prefill_partner_wait(*upper.at(helper), helper);
+    }
+    if a.kv_group > 1 {
+        mesh::group_range(0, 0, 0, a.group_first, a.kv_group);
+    }
+    profile::stage(TT_PROFILE_ATTENTION);
+}
+
+/// A sliding-window pass's rows start..end of the shard's to helper `helper` (partner_sliding). Returns the task's
+/// sequence number, 0 with no rows.
+#[cold]
+fn partner_sliding_post(desc: &LayerDesc, layer: u32, first: u32, base: u32, start: u32, end: u32, helper: u32) -> u32 {
+    if start == end {
+        return 0;
+    }
+    prefill_partner_words(helper);
+    let t: &SlidingTask = task::block();
+    t.head.kind.set(Kind::Sliding as u32);
+    t.head.desc.set(desc.addr());
+    t.layer.set(layer);
+    t.first.set(first);
+    t.base.set(base);
+    t.start.set(start);
+    t.end.set(end);
+    prefill_partner_send(task::SLIDING_LAST, end, 0, 0, helper)
+}
+
+/// A tile's share of a sliding-window pass's rows (sliding_attention): its shard's rows start..end (row piece + i *
+/// kv_group for i in start..end), each attended after the ring's L1 copy is brought up to it from the rows' keys and
+/// values (kv), as the ring is when the row attends it token by token, and its output slices sent to the KV head
+/// group's shards (in `column`, its shard's).
+fn sliding_rows(desc: &LayerDesc, layer: u32, first: u32, base: u32, start: u32, end: u32, column: u32) {
+    let a = AttentionShard::get();
+    let attended = a.query_slice();
+    let cache = KvCache::of(desc);
+    let ring = Dram { coord: noc::own_coord(), addr: TT_ATTENTION_KEY_CHUNK_L1_ADDR };
+    let ring_values = TT_ATTENTION_VALUE_CHUNK_L1_ADDR - TT_ATTENTION_KEY_CHUNK_L1_ADDR;
     // Every row's pass starts from the same state: each head's maximum its sink, its denominator the sink's term.
     let sink_first = a.query_head_first - a.query_head_first % TT_GPT_OSS_QUERY_GROUP;
     let maximum: [f32; TT_GPT_OSS_QUERY_GROUP as usize] =
         core::array::from_fn(|h| bf16_to_f32(rd16(TT_ATTENTION_SINK_L1_ADDR + (sink_first + h as u32) * 2)));
     attention::stats_store(&maximum, &[1.0; TT_GPT_OSS_QUERY_GROUP as usize], 1);
     let mut ring_rows = 0;
-    let mut row = a.piece;
-    while row < count {
+    for i in start..end {
+        let row = a.piece + i * a.kv_group;
         let position = first + row;
         while ring_rows <= row {
             let ring_row = (first + ring_rows) & RING_CACHE_MASK;
@@ -538,7 +590,7 @@ fn sliding_attention(desc: &LayerDesc, sinks: Sinks, layer: u32, first: u32, cou
         // Each shard of the group its heads' slice.
         for peer in 0..a.kv_group {
             noc::write_async(
-                mesh::peer_coord(a.group_first + peer),
+                noc::in_column(mesh::peer_coord(a.group_first + peer), column),
                 TT_PREFILL_ATTENTION_OUT_L1_ADDR + row * attended,
                 TT_ATTENTION_OUT_L1_ADDR + peer * attended,
                 attended,
@@ -546,12 +598,31 @@ fn sliding_attention(desc: &LayerDesc, sinks: Sinks, layer: u32, first: u32, cou
             );
         }
         noc::wait_id(id::BLOCKING, 0);
-        row += a.kv_group;
     }
-    if a.kv_group > 1 {
-        mesh::group_range(0, 0, 0, a.group_first, a.kv_group);
-    }
-    profile::stage(TT_PROFILE_ATTENTION);
+}
+
+/// On a helper: its share of a sliding-window pass's rows (sliding_attention), from the shard's second copy of the ring
+/// as read, the pass's keys and values and the share's staged queries.
+#[cold]
+pub fn partner_sliding(worker: u32) {
+    let t: &SlidingTask = task::block();
+    let desc = LayerDesc::at(t.head.desc.get());
+    let a = AttentionShard::get();
+    let (start, end) = (t.start.get(), t.end.get());
+    let last = a.piece + (end - 1) * a.kv_group;
+    let (keys, values) = (TT_ATTENTION_KEY_CHUNK_L1_ADDR, TT_ATTENTION_VALUE_CHUNK_L1_ADDR);
+    noc::read_async(id::BLOCKING, worker, keys + RING_COPY, keys, RING_COPY);
+    noc::read_async(id::BLOCKING, worker, values + RING_COPY, values, RING_COPY);
+    // The pass's keys and the batch's values, which follow them.
+    let values_end = TT_PREFILL_VALUE_L1_ADDR + PIECES * BATCH_ROWS * VALUE_ROW_BYTES;
+    noc::read_async(id::BLOCKING, worker, kv(0), kv(0), values_end - kv(0));
+    let faces = attention::faces((a.piece + start * a.kv_group) * TT_GPT_OSS_QUERY_GROUP);
+    let faces_end = attention::faces(last * TT_GPT_OSS_QUERY_GROUP) + TT_ATTENTION_QUERY_FACE_BYTES;
+    noc::read_async(id::BLOCKING, worker, faces, faces, faces_end - faces);
+    Sinks::read(desc).wait();
+    noc::wait_id(id::BLOCKING, 0);
+    fence(); // BRISC reads the sinks
+    sliding_rows(desc, t.layer.get(), t.first.get(), t.base.get(), start, end, noc::column(worker));
 }
 
 /// This shard's Q weight and bias (its rows' blocks).
@@ -561,12 +632,13 @@ fn query_weights(desc: &LayerDesc, a: &AttentionShard) -> (Dram, Dram) {
 
 const Q_BLOCKS: u32 = TT_QUERY_ROW_BLOCKS / SHARDS;
 
-/// Q's bias (into a batch's `count` rows' outputs) and first strips, read ahead while the batch's norms run.
-fn query_read_ahead(desc: &LayerDesc, a: &AttentionShard, count: u32) -> Ahead {
+/// Q's bias (into a batch's `count` rows' outputs) and first strips (into staging buffers `buffer` and the next), read
+/// ahead while the batch's norms run, or, across chips, while the batch before's outputs are gathered.
+fn query_read_ahead(desc: &LayerDesc, a: &AttentionShard, count: u32, buffer: u32) -> Ahead {
     let (weight, bias) = query_weights(desc, a);
     let mut query = Rows::<u32, ROWS_MAX>::new();
     query.fill(count, row_output);
-    rows_read_ahead(Format::Fp32, weight, bias, TT_GPT_OSS_DIM, Q_BLOCKS, query.upto(count), 0)
+    rows_read_ahead(Format::Fp32, weight, bias, TT_GPT_OSS_DIM, Q_BLOCKS, query.upto(count), buffer)
 }
 
 /// Q, K and V for a batch's `count` rows from its token groups: Q into the rows' outputs, K and V into their rows.
@@ -590,17 +662,10 @@ fn qkv(desc: &LayerDesc, count: u32, q_ahead: Ahead) {
         v_weight: desc.value_weight.get(),
         v_bias: desc.value_bias.get().offset(a.kv_start * BF16_BLOCK),
     };
-    // With helpers, K and V on the first (partner_kv) while this shard computes Q.
-    let kv_task = if prefill_helpers() != 0 { partner_kv_post(count, w, key_of(0), value_of(0)) } else { 0 };
+    // K and V on the first helper (partner_kv) while this shard computes Q.
+    let kv_task = partner_kv_post(count, w, key_of(0), value_of(0));
     rows_matvec(Format::Fp32, q_weight, q_bias, TT_GPT_OSS_DIM, Q_BLOCKS, query.upto(count), GROUPS, q_ahead);
-    if kv_task != 0 {
-        prefill_partner_wait(kv_task, 0);
-    } else {
-        let (mut key, mut value) = (Rows::<u32, ROWS_MAX>::new(), Rows::<u32, ROWS_MAX>::new());
-        key.fill(count, key_of);
-        value.fill(count, value_of);
-        kv_matvecs(w, &key, &value);
-    }
+    prefill_partner_wait(kv_task, 0);
 }
 
 /// A batch's output projection: this shard's blocks of the attention output's projection for each row, onto the
@@ -650,16 +715,19 @@ fn slot(count: u32, row: u32) -> u32 {
 /// projection's token groups (OUTPUT_GROUPS): once every local peer has combined (the barrier), each shard puts its
 /// slices into its group rows, then one local gather and, across chips, one exchange posted on NoC 1, of a piece a
 /// group. With `next_qkv`, the next batch's rows' Q, K and V (their norms are done) are computed while the
-/// exchange is in flight. The projection's bias and first strips are read before the exchange's wait (after the next
-/// Q, K and V, which use the staging buffers and the token groups the bias goes into); returns them.
+/// exchange is in flight, Q from its bias and first strips read under the gather. The projection's bias and first
+/// strips are read before the exchange's wait (after the next Q, K and V, which use the staging buffers and the token
+/// groups the bias goes into); returns them.
 #[inline(never)]
 fn attention_outputs(count: u32, a: &AttentionShard, next_qkv: Option<(&LayerDesc, u32)>, o: &Projection) -> Ahead {
     const MAX_GROUPS: usize = ROWS_MAX / 8;
     let slice = a.query_slice();
     let bytes = a.query_heads * TT_GPT_OSS_HEAD_SIZE * TT_MVMUL_GROUP_ROW_BYTES / TT_MVMUL_TILE_DIM;
     let groups = count.div_ceil(8);
-    // On one chip the projection's bias and first strips are read now, under the gather.
+    // Read now, under the gather: on one chip the projection's bias and first strips, across chips the next batch's
+    // Q's.
     let early = if SHARDS == PEERS { Some(o.read_ahead()) } else { None };
+    let q_ahead = next_qkv.map_or(Ahead::default(), |(desc, next)| query_read_ahead(desc, a, next, 1));
     let mut offsets = [0u32; MAX_GROUPS];
     let mut sizes = [0u32; MAX_GROUPS];
     mesh::barrier();
@@ -693,7 +761,7 @@ fn attention_outputs(count: u32, a: &AttentionShard, next_qkv: Option<(&LayerDes
     );
     if let Some((desc, next)) = next_qkv {
         profile::stage(TT_PROFILE_ATTENTION);
-        qkv(desc, next, Ahead::default());
+        qkv(desc, next, q_ahead);
         profile::stage(TT_PROFILE_QKV);
     }
     let ahead = o.read_ahead();
@@ -726,7 +794,7 @@ fn rope_tables(position: u32, rows: u32) {
 /// for all of them (each weight strip read once), their attention (a token a pass in a sliding-window layer, one
 /// pass in a full one), then the output projection for all of them. Across chips the batch after (`next` rows) has
 /// its norms posted ahead, under this batch's Q, K and V or output projection; once they are, its norms are finished
-/// before this batch's attention and its Q, K and V computed under this batch's output exchange.
+/// after this batch's attention and its Q, K and V computed under this batch's output exchange.
 #[inline(never)]
 pub fn attention_half(
     desc: &LayerDesc,
@@ -751,7 +819,7 @@ pub fn attention_half(
     rope_tables(position, count.min(TT_MVMUL_ROWS_MAX));
     residuals(first_token, count, Move::Load);
     if !state.ready {
-        let q_ahead = query_read_ahead(desc, &a, count);
+        let q_ahead = query_read_ahead(desc, &a, count, 0);
         norms(norm, count, state.posted);
         inputs_to_groups(count);
         state = Batches { posted: next != 0 && norms_ahead(first_token + count, next), ready: false };
@@ -759,14 +827,8 @@ pub fn attention_half(
         qkv(desc, count, q_ahead);
         profile::stage(TT_PROFILE_QKV);
     }
-    // The batch after's norms, if posted, into its token groups (this batch's Q, K and V are done with them).
     let ahead = next.min(PREFILL.rows);
     let pipelined = state.posted;
-    if pipelined {
-        norms(norm, ahead, true);
-        inputs_to_groups(ahead);
-        profile::stage(TT_PROFILE_NORM);
-    }
 
     // The projections overwrite the rows' Q, K and V, which their attention consumed; across chips they go into the
     // token groups instead, which Q, K and V are done with (the rows' outputs may hold the batch after's Q), and read
@@ -812,6 +874,14 @@ pub fn attention_half(
         }
         base += TT_MVMUL_ROWS_MAX;
     }
+    // The batch after's norms, if posted, into its token groups (this batch's Q, K and V are done with them): their
+    // exchange had this batch's attention to finish under.
+    if pipelined {
+        profile::stage(TT_PROFILE_ATTENTION);
+        norms(norm, ahead, true);
+        inputs_to_groups(ahead);
+        profile::stage(TT_PROFILE_NORM);
+    }
     let o_ahead = attention_outputs(count, &a, if pipelined { Some((desc, ahead)) } else { None }, &o);
     let after = if pipelined { next - ahead } else { next };
     let state =
@@ -836,15 +906,15 @@ pub mod passes {
     use core::sync::atomic::Ordering::Relaxed;
 
     use crate::attention::{
-        self, helper_coord, prefill_helper_done, prefill_helper_last, prefill_helpers, prefill_partner_send,
-        prefill_partner_wait, prefill_partner_words,
+        self, helper_coord, prefill_helper_done, prefill_helper_last, prefill_partner_send, prefill_partner_wait,
+        prefill_partner_words,
     };
     use crate::constants::*;
     use crate::hw::{At, Rows, Vol, at, cfg, div, fence, fence_l1, rd32, rem, wr32};
     use crate::layout::task::{self, Head, Kind, PassFlags, PassTask};
     use crate::layout::{
-        CHIP_STRIDE, DOWN_ROWS, GROUPS, INPUT_BYTES, LayerDesc, PASS_ROWS, PREFILL, TILE_ROWS, down_slice, moe_input,
-        pass_set,
+        CHIP_STRIDE, DOWN_ROWS, GROUPS, INPUT_BYTES, LayerDesc, PASS_ROWS, PASS_TILE_ROWS, PREFILL, TILE_ROWS,
+        down_slice, moe_input, pass_set,
     };
     use crate::matvec::groups::{self, Chain, Tokens};
     use crate::matvec::{self, Ahead, Dram, read_strip};
@@ -856,6 +926,9 @@ pub mod passes {
     };
     use crate::profile;
     use crate::tensix::{Format, Tensix};
+
+    /// A residual reduction's rows (moe::reduce_blocks, one Tensix job): their scales are on BRISC's stack.
+    const REDUCE_ROWS: usize = 8;
 
     /// Where row `row`'s rank `rank` down projection slice goes in the prefill staging in DRAM.
     fn down_stage(row: u32, rank: u32) -> u32 {
@@ -998,11 +1071,7 @@ pub mod passes {
     }
 
     fn chip_stage(set: u32) -> u32 {
-        if SHARDS > TT_MAX_SHARDS {
-            set + (if prefill_helpers() < 3 { 2 } else { 1 }) * TT_PREFILL_DIM_GROUP_BYTES
-        } else {
-            set
-        }
+        if SHARDS > TT_MAX_SHARDS { set + TT_PREFILL_DIM_GROUP_BYTES } else { set }
     }
 
     /// Row `row`'s norm output from DRAM into input slot `slot`, under ID 4, which nothing else waits on.
@@ -1015,14 +1084,14 @@ pub mod passes {
     /// + h helper h) computes rows split(count, t) to split(count, t + 1), the first tiles one group more than the rest
     /// where they don't divide evenly (so the tiles with rows are the first ones, tiles(count) of them).
     fn split(count: u32, tile: u32) -> u32 {
-        let tiles = 1 + prefill_helpers();
+        let tiles = 1 + TT_HELPERS;
         let groups = count.div_ceil(8);
         let rest = rem(groups, tiles);
         ((tile * div(groups, tiles) + tile.min(rest)) * 8).min(count)
     }
 
     fn tiles(count: u32) -> u32 {
-        count.div_ceil(8).min(1 + prefill_helpers())
+        count.div_ceil(8).min(1 + TT_HELPERS)
     }
 
     /// The group tile computing group g of a pass of `count` rows: its column (0: the shard), and where the group is in
@@ -1114,11 +1183,11 @@ pub mod passes {
         count
     }
 
-    /// A pass: an expert's next rows from entry `first` of the routed order, up to 8 rows a group tile (at least 32
-    /// rows, at most PASS_ROWS), and this tile's rows' norm outputs from DRAM into input slots 0.. Returns the entry
+    /// A pass: an expert's next rows from entry `first` of the routed order, up to PASS_TILE_ROWS a group tile (at least
+    /// 32 rows, at most PASS_ROWS), and this tile's rows' norm outputs from DRAM into input slots 0.. Returns the entry
     /// after the pass.
     fn read(total: u32, first: u32) -> u32 {
-        let tiles_rows = 8 * (1 + prefill_helpers());
+        let tiles_rows = PASS_TILE_ROWS * (1 + TT_HELPERS);
         let cap = tiles_rows.max(32).min(PASS_ROWS);
         let expert = Entry::at(first).expert();
         let mut end = first;
@@ -1299,7 +1368,7 @@ pub mod passes {
         noc::wait_id(id::BLOCKING, 0); // this chip's columns are at their owners
         profile::stage(TT_PROFILE_SWIGLU);
         let mut helper = 0;
-        while pass.keep < pass.count && helper < prefill_helpers() {
+        while pass.keep < pass.count && helper < TT_HELPERS {
             partner_post(desc, Kind::PassDown, pass, helper);
             helper += 1;
         }
@@ -1332,6 +1401,7 @@ pub mod passes {
         match kind {
             Kind::Attention => attention::partner_attention(TT_L1_PREFILL_TASK_ADDR, worker),
             Kind::Kv => prefill::partner_kv(worker),
+            Kind::Sliding => prefill::partner_sliding(worker),
             // Posted only with a spread cache.
             Kind::Combine if SHARDS > TT_GPT_OSS_KV_HEADS => {
                 attention::partner_combine(TT_L1_PREFILL_TASK_ADDR, worker)
@@ -1417,6 +1487,8 @@ pub mod passes {
             noc::wait_id(id::BLOCKING, 0);
             residuals(base, rows, Move::Load);
             norms(desc.post_attention_norm.get(), rows, posted);
+            // The next batch's first norm group, under these rows' copies, token groups and router.
+            posted = batch_end < count && norms_ahead(batch_end, count - batch_end);
             for row in base..batch_end {
                 noc::write_async(
                     stage.coord,
@@ -1432,8 +1504,6 @@ pub mod passes {
             profile::stage(TT_PROFILE_NORM);
             let mut output = Rows::<u32, { TT_MVMUL_ROWS_MAX as usize }>::new();
             output.fill(rows, |row| PREFILL.router + row * TT_GPT_OSS_MAX_EXPERTS * 4 + router.offset);
-            // The next batch's first norm group, under the router.
-            posted = batch_end < count && norms_ahead(batch_end, count - batch_end);
             rows_matvec(
                 Format::Fp32,
                 desc.router_weight.get(),
@@ -1444,15 +1514,18 @@ pub mod passes {
                 GROUPS,
                 Ahead::default(),
             );
-            // Each row's logits to the router group's member that picks its top four (`per` rows each, in order), one
-            // barrier, then this member's rows' top fours, sent on to the group; routes are read only after the
-            // batches.
-            let per = div(rows + router.parts - 1, router.parts);
-            let own_first = ((peer - router.first) * per).min(rows);
+            // Every local peer picks the top fours of `per` rows, in order: each of its rows' logits from its router
+            // group, one barrier, then this peer's rows' top fours, sent on to every peer; routes are read only after
+            // the batches.
+            let per = div(rows + PEERS - 1, PEERS);
+            let own_first = (peer * per).min(rows);
             let own_end = (own_first + per).min(rows);
             if router.parts > 1 {
                 for (row, &logits) in (0..rows).zip(&output) {
-                    mesh::group_send(logits, 0, router.rows * 4, router.first + div(row, per), 1);
+                    let picker = div(row, per);
+                    if picker >= router.first && picker < router.first + router.parts {
+                        mesh::group_send(logits, 0, router.rows * 4, picker, 1);
+                    }
                 }
                 mesh::group_barrier(router.first, router.parts);
                 fence(); // top four reads logits written by chip-local peers
@@ -1467,47 +1540,42 @@ pub mod passes {
                     word.set(s);
                 }
             }
-            if router.parts > 1 && own_first < own_end {
+            if own_first < own_end {
                 fence_l1(); // the routes are in L1 before the NoC reads them
                 mesh::group_send(
                     TT_PREFILL_ROUTES_L1_ADDR,
                     (base + own_first) * TT_PREFILL_ROUTE_BYTES,
                     (own_end - own_first) * TT_PREFILL_ROUTE_BYTES,
-                    router.first,
-                    router.parts,
+                    0,
+                    PEERS,
                 );
             }
             profile::stage(TT_PROFILE_ROUTER);
             base += PREFILL.rows;
         }
 
-        if router.parts > 1 {
-            mesh::group_barrier(router.first, router.parts); // every row's route is here
-        }
+        mesh::group_barrier(0, PEERS); // every row's route is here
+        fence(); // the routes peers wrote
 
         // The routed rows in expert order, each expert's in row and rank order: a counting sort through each expert's
         // end in the order.
-        let expert_end = |expert: u32| TT_PREFILL_EXPERT_END_L1_ADDR + expert * 4;
-        for expert in 0..EXPERTS {
-            wr32(expert_end(expert), 0);
-        }
+        let mut ends = [0u32; EXPERTS as usize];
         for row in 0..count {
             for word in &route(row).expert {
-                let end = expert_end(word.get());
-                wr32(end, rd32(end) + 1);
+                *ends.at_mut(word.get()) += 1;
             }
         }
         let mut total = 0;
-        for expert in 0..EXPERTS {
-            total += rd32(expert_end(expert));
-            wr32(expert_end(expert), total);
+        for end in &mut ends {
+            total += *end;
+            *end = total;
         }
         for row in (0..count).rev() {
             for (rank, word) in (0..4).zip(&route(row).expert).rev() {
                 let expert = word.get();
-                let end = rd32(expert_end(expert)) - 1;
-                wr32(expert_end(expert), end);
-                wr32(TT_PREFILL_ORDER_L1_ADDR + end * 4, Entry::new(expert, Routed { row, rank }).0);
+                let end = ends.at_mut(expert);
+                *end -= 1;
+                wr32(TT_PREFILL_ORDER_L1_ADDR + *end * 4, Entry::new(expert, Routed { row, rank }).0);
             }
         }
 
@@ -1538,8 +1606,8 @@ pub mod passes {
             // The first matvec's bias and first strips under the pass's inputs and posts.
             let ahead = expert_ahead(pass, &hidden_matvec(desc, pass, Hidden::Up, &mut Outputs::new()));
             inputs(pass);
-            let mut upper = [0u32; TT_MAX_HELPERS as usize];
-            for (helper, sequence) in (0..prefill_helpers()).zip(&mut upper) {
+            let mut upper = [0u32; TT_HELPERS as usize];
+            for (helper, sequence) in (0..TT_HELPERS).zip(&mut upper) {
                 *sequence = partner_post(desc, Kind::PassInputs, pass, helper);
             }
             first = end;
@@ -1550,21 +1618,22 @@ pub mod passes {
             if n != 0 {
                 down(desc, previous);
             }
-            for (helper, &sequence) in (0..prefill_helpers()).zip(&upper) {
+            for (helper, &sequence) in (0..TT_HELPERS).zip(&upper) {
                 prefill_partner_wait(sequence, helper); // the helpers' groups' SwiGLU outputs are in
             }
             send(pass);
             n += 1;
         }
         down(desc, passes.at((n + 1) & 1));
-        for helper in 0..prefill_helpers() {
+        for helper in 0..TT_HELPERS {
             prefill_partner_wait(prefill_helper_last(helper), helper); // the helpers' down slices are in DRAM
         }
         // The passes' down input sets overlap the norm scratch, which the peers' next norms write: every local peer is
         // done with its last pass first.
         mesh::barrier();
 
-        for row in 0..count {
+        let mut row = 0;
+        while row < count {
             let chunk_row = row % DOWN_ROWS;
             let rows = (count - (row - chunk_row)).min(DOWN_ROWS);
             if chunk_row == 0 {
@@ -1574,18 +1643,25 @@ pub mod passes {
                 read_strip(stage, down_stage(row, 0), rows * 4 * PREFILL.down_bytes, PREFILL.down, id::BLOCKING);
                 residuals(row, rows, Move::Load);
             }
-            // The row's four slices, read where they are (the loads above were waited for).
-            let scale_bits: [u32; 4] = core::array::from_fn(|i| route(row).scale_bits.at(i as u32).get());
+            // Up to REDUCE_ROWS rows' four slices each, read where they are (the loads above were waited for).
+            let n = (rows - chunk_row).min(REDUCE_ROWS as u32);
+            let mut scale_bits = Rows::<[u32; 4], REDUCE_ROWS>::new();
+            scale_bits.fill(n, |r| {
+                let scales: [u32; 4] = core::array::from_fn(|i| route(row + r).scale_bits.at(i as u32).get());
+                scales // fwcheck takes from_fn with its array type only
+            });
             moe::reduce_blocks(
                 &scale_bits,
                 down_first,
                 down_count,
                 residual_slot(chunk_row) - residual_offset,
+                prefill::slot_bytes(),
                 DownOutputs::Slices { base: down_slice(chunk_row * 4, down_first), slice_bytes: PREFILL.down_bytes },
             );
-            if chunk_row + 1 == rows {
+            if chunk_row + n == rows {
                 residuals(row - chunk_row, rows, Move::Save);
             }
+            row += n;
         }
         profile::stage(TT_PROFILE_RESIDUAL);
     }

@@ -596,6 +596,16 @@ def tensix_primitive(item, local):
 RAW_L1 = {}
 RAW_L1_REFUSED = set()
 RAW_STALL = None  # the instruction that holds units until conditions are met (StallWait)
+# Tensix instructions written outside the trusted layer that move the packer's L1 destination or pack (the host
+# model's): the replay follows them (Tile.tensix_word), so a pack writes where the hardware would.
+PACK_WORDS = set()
+# The trusted layer's functions that set what packs write (the host model's): fq -> how (packer_effects reads the
+# rest of tensix.rs's functions; these are modeled instead).
+PACK_SETTERS = {}
+# The config words of the packer's destination Y and Z strides, and how each word holds its stride (None: a value
+# the replay doesn't take, refused at the next pack that needs it); the host model's.
+PACK_STRIDE_REGS = (None, None)
+PACK_STRIDE_OF = {'ystride': lambda v: None, 'zstride': lambda v: None}
 # What a tensix.rs function may call besides tensix.rs's own (Tensix words and config): the host model's
 # (trusted_layer).
 TENSIX_CALLS = set()
@@ -628,7 +638,7 @@ MACRO_EXPANDERS = {}
 
 
 def trusted_layer(files, fns, modules, macros, tensix_calls, expanders=None, raw_l1=None, raw_l1_refused=(),
-                  raw_stall=None):
+                  raw_stall=None, pack_words=(), pack_setters=None, pack_strides=None):
     """The host model's trusted layer: its file names, functions (fq -> kind), modules (fq -> kind), macros (name ->
     kind), the calls a Tensix function of it may make, and the macros it expands (name -> fn(text) -> source)."""
     TRUSTED_FILES.update(files)
@@ -638,6 +648,12 @@ def trusted_layer(files, fns, modules, macros, tensix_calls, expanders=None, raw
     TENSIX_CALLS.update(tensix_calls)
     RAW_L1.update(raw_l1 or {})
     RAW_L1_REFUSED.update(raw_l1_refused)
+    PACK_WORDS.update(pack_words)
+    PACK_SETTERS.update(pack_setters or {})
+    global PACK_STRIDE_REGS
+    if pack_strides is not None:
+        PACK_STRIDE_REGS = tuple(reg for reg, _ in pack_strides)
+        PACK_STRIDE_OF.update(zip(('ystride', 'zstride'), (of for _, of in pack_strides)))
     global RAW_STALL
     if raw_stall is not None:  # a second crate's trusted layer keeps the first's
         RAW_STALL = raw_stall
@@ -656,6 +672,7 @@ class Compiler:
         self.fns = {}  # Item -> Fn
         self.tensix_names = None  # tensix.rs's function names (tensix_primitive)
         self.base_setter_names = None  # tensix.rs's functions that write an L1 base register (base_setters)
+        self.packer_effect_map = None  # tensix.rs's functions' effects on what packs write (packer_effects)
         self.lines = []
         self.pending = []
         self.consts = {}  # Item -> python global name
@@ -940,7 +957,8 @@ class Compiler:
                     found = True
                     return
                 elif n.kind == 'macro' and MACROS.get(n.segs[-1]) == 'tensix' and n.path not in TRUSTED_FILES and \
-                        next((t[1] for t in n.tokens[1:-1] if t[1][:1].isupper()), None) in (*RAW_L1, RAW_STALL):
+                        next((t[1] for t in n.tokens[1:-1] if t[1][:1].isupper()), None) in (*RAW_L1, RAW_STALL,
+                                                                                            *PACK_WORDS):
                     found = True  # a raw unpack or pack: its footprint
                     return
                 elif n.kind == 'path':
@@ -960,6 +978,9 @@ class Compiler:
     def call_effect(self, target, node):
         if isinstance(target, Item) and target.kind == 'fn':
             prim = self.primitive(target)
+            if target.fq == 'crate::hw::push' and node.path not in TRUSTED_FILES and node.args and \
+                    node.args[0].kind == 'struct_lit' and node.args[0].segs[-1] in PACK_WORDS:
+                return True  # a pack or a packer counter write: the replay follows it
             if prim:
                 return prim not in ('pure', 'float', 'encoder', 'tensix', 'tensix_body', 'div', 'rem', 'stop', 'place4',
                                     'place2', 'arena_enter', 'view_at', 'view_all', 'view_addr', 'view_len',
@@ -1477,9 +1498,9 @@ class Compiler:
                 t = arith_expect if arith_expect in INT else 'int'
         lines, (a, b) = self.seq([(pre1, a), (pre2, b)])
         if t == 'int' and op in ('+', '-', '*') and not self.first_pass:
-            # Still unconstrained in the final pass: the value wraps as rustc's default, i32 (the type stays
-            # open, so a `let` of it still takes its inferred type).
-            return lines, self.mask(f'{a} {op} {b}', 'i32'), 'int'
+            # Still unconstrained in the final pass: the value is rustc's default, i32's (the type stays open, so a
+            # `let` of it still takes its inferred type).
+            return lines, self.checked(f'{a} {op} {b}', 'i32', e), 'int'
         if op in ('==', '!=', '<', '>', '<=', '>='):
             return lines, f'({a} {op} {b})', 'bool'
         if t in FLOAT:
@@ -1514,10 +1535,12 @@ class Compiler:
         code = {'/': f'fdiv({a}, {b})', '%': f'frem({a}, {b})'}.get(op, f'({a} {op} {b})')
         return f'f32r({code})' if t == 'f32' else code
 
-    def checked(self, code, t, node):
-        """A plain `+ - *` of type t: with overflow checks, a value that doesn't fit is a panic at node."""
+    def checked(self, code, t, node, wrapped=None):
+        """An integer operation of type t that overflow checks cover (`+ - *`, unary `-`, abs, pow, sum,
+        next_multiple_of): with them, a value that doesn't fit is a panic at node; without, `wrapped` (default
+        `code`) wraps."""
         if t not in INT or not self.overflow_checks:
-            return self.mask(code, t)
+            return self.mask(code if wrapped is None else wrapped, t)
         return f'ovf({code}, {INT[t]}, {self.site(node)})'
 
     def shift(self, a, op, b, t, node):
@@ -1548,7 +1571,7 @@ class Compiler:
                 return pre, f'(-{code})', t
             if t == 'int':
                 return pre, f'(-{code})', 'int'
-            return pre, self.mask(f'-{code}', t), t
+            return pre, self.checked(f'-{code}', t, e), t
         self.refuse(e, f'unary {e.op}')
 
     def e_cast(self, e, scope, expect):
@@ -1748,7 +1771,6 @@ class Compiler:
             target = self.cur_owner if len(e.segs) == 1 else self.crate.resolve_in(self.cur_owner, e.segs[1:])
         if isinstance(target, tuple) and target[0] == 'variant':
             enum, name = target[1], target[2]
-            d = None
             parts = []
             names = []
             vfields = next((v[1] for v in enum.node.variants if v[0] == name), None) or []
@@ -2246,6 +2268,14 @@ class Compiler:
             self.refuse(node, f'{name}: which unit it runs on is not a literal the checker can read')
         return units[key]
 
+    def pack_word(self, name, word, scope, node):
+        """A PACK_WORDS instruction (a struct literal) outside the trusted layer, as the replay's Tile follows it."""
+        if word.kind != 'struct_lit' or word.segs[-1] != name:
+            self.refuse(node, f'{name}: written as a struct literal outside the trusted layer, so the replay reads '
+                              'its fields')
+        pre, code, _ = self.expr(word, scope, None)
+        return pre, f'(yield from T.tensix_word({name!r}, {code}, {self.site(node)}))', 'unit'
+
     def e_macro(self, e, scope, expect, stmt=False):
         name = e.segs[-1]
         kind = MACROS.get(name)
@@ -2258,6 +2288,11 @@ class Compiler:
                 stall, wait = (sorted({w for w in self.field_words(words, f) if w[:1].isupper()})
                                for f in ('stall', 'wait'))
                 return [], f'(yield from T.tensix_stall({stall!r}, {wait!r}, {self.site(e)}))', 'unit'
+            name = next((w for w in words if w[:1].isupper()), None)
+            if name in PACK_WORDS and e.path not in TRUSTED_FILES:
+                # A pack, or a write of the packer's destination counters: the replay follows it.
+                word = rs_parse.parse_tokens(e.tokens[1:-1], e.path).expr()
+                return self.pack_word(name, word, scope, e)
             unit = self.raw_l1_unit(e, words)
             if unit is None:
                 return [], 'None', 'unit'
@@ -2487,7 +2522,7 @@ class Compiler:
             self.unify(ast_t[2], t[2], generics, names)
 
     def base_setters(self):
-        """The names of tensix.rs's functions that write an L1 base register (name `Base`, or call one that does):
+        """The fqs of tensix.rs's functions that write an L1 base register (name `Base`, or call one that does):
         after one, the replay no longer knows the bases, and a raw unpack or pack is refused until they are set."""
         if self.base_setter_names is None:
             fns = [it for it in self.crate.fns.values() if it.node.path == 'tensix.rs']
@@ -2510,28 +2545,111 @@ class Compiler:
                             visit(x)
 
                 visit(it.node.body)
-                m0, n0 = uses.get(it.node.name, (False, set()))  # methods of one name: any of them
-                uses[it.node.name] = (m0 or mentions[0], n0 | names)
-            setters = {name for name, (m, called) in uses.items()
+                uses[it.fq] = (mentions[0], names)
+            setters = {fq for fq, (m, called) in uses.items()
                        if m or called & {'set_base', 'set_base_pipelined', 'set_pack_output_base_pipelined'}}
-            while True:
-                more = {name for name, (_, called) in uses.items() if called & setters} - setters
+            while True:  # a callee by name: any tensix.rs function of that name
+                names = {fq.rsplit('::', 1)[1] for fq in setters}
+                more = {fq for fq, (_, called) in uses.items() if called & names} - setters
                 if not more:
                     break
                 setters |= more
             self.base_setter_names = setters
         return self.base_setter_names
 
+    def packer_effects(self):
+        """What each of tensix.rs's functions leaves of the facts a pack's destination is computed from (Tile.pacr):
+        fq -> {fact: value, or None when not known}. 'esize' (the output format's bytes a datum: a call of
+        pack_config, or setup_f32_sfpu, with a literal format), 'ystride' and 'zstride' (config words PACK_STRIDE_REGS:
+        a literal cfg write), 'counters' (a write of the packer's ADCs, or a pack: the trusted layer leaves its
+        destination counters at zero and its packs ended). A callee counts: by name, every tensix.rs function of that
+        name, and a fact one of them sets and another doesn't, or sets otherwise, is not known. PACK_SETTERS'
+        functions are modeled instead, at their calls; their own effects count for their callers here."""
+        if self.packer_effect_map is None:
+            fns = [it for it in self.crate.fns.values() if it.node.path == 'tensix.rs']
+            keep = object()  # a fact a function leaves as it was
+            direct = {}
+            for it in fns:
+                eff, called = {}, set()
+
+                def lit(n):
+                    return n.value if isinstance(n, Node) and n.kind == 'lit' and n.lit in ('int', 'bool') else None
+
+                def visit(n):
+                    if isinstance(n, Node):
+                        words = {t[1] for t in n.tokens} if n.kind == 'macro' else set()
+                        if n.kind == 'macro' and (words & {'ADC_PACK', 'Pacr'} or n.segs[-1] == 'set_pack_addr_mod') \
+                                or n.kind == 'path' and n.segments and n.segments[-1] in ('ADC_PACK', 'Pacr') \
+                                or n.kind == 'struct_lit' and n.segs[-1] == 'Pacr':
+                            eff.setdefault('counters', set()).add(True)
+                        elif n.kind == 'call' and n.func.kind == 'path' and n.func.segments:
+                            name = n.func.segments[-1]
+                            called.add(name)
+                            if name == 'cfg' and len(n.args) == 2 and n.args[0].kind != 'cast':
+                                # (A cast register is set_base's: `base as u32`, an L1 base register.)
+                                reg, value = lit(n.args[0]), lit(n.args[1])
+                                for r, fact in zip(PACK_STRIDE_REGS, ('ystride', 'zstride')):
+                                    if reg is None or reg == r:
+                                        eff.setdefault(fact, set()).add(
+                                            PACK_STRIDE_OF[fact](value) if reg == r and value is not None else None)
+                            elif name == 'pack_config' and len(n.args) == 3:
+                                fp32 = lit(n.args[1])
+                                eff.setdefault('esize', set()).add(None if fp32 is None else 4 if fp32 else 2)
+                            elif name == 'setup_f32_sfpu' and len(n.args) == 1:
+                                a = n.args[0]
+                                fmt = a.segments[-1] if a.kind == 'path' else None
+                                eff.setdefault('esize', set()).add({'Fp32': 4, 'Bf16': 2}.get(fmt))
+                        elif n.kind == 'method':
+                            called.add(n.name)
+                        for v in n.f.values():
+                            visit(v)
+                    elif isinstance(n, (list, tuple)):
+                        for x in n:
+                            visit(x)
+
+                visit(it.node.body)
+                direct[it.fq] = (eff, called)
+            by_name = {}
+            for it in fns:
+                by_name.setdefault(it.node.name, []).append(it.fq)
+            # pack_config's and setup_f32_sfpu's own bodies set the format from their argument: their calls count.
+            total = {fq: {k: set(v) for k, v in eff.items()} for fq, (eff, _) in direct.items()}
+            changed = True
+            while changed:
+                changed = False
+                for fq, (_, called) in direct.items():
+                    for callee in called - {'pack_config', 'setup_f32_sfpu'}:
+                        group = [total[c] for c in by_name.get(callee, ()) if c != fq]
+                        for k in {k for e in group for k in e}:
+                            v = set().union(*(e.get(k, {keep}) for e in group))
+                            if not v <= total[fq].setdefault(k, set()):
+                                total[fq][k] |= v
+                                changed = True
+            self.packer_effect_map = {fq: {k: next(iter(v)) if len(v) == 1 and keep not in v else None
+                                           for k, v in eff.items()} for fq, eff in total.items() if eff}
+        return self.packer_effect_map
+
     def primitive_call(self, prim, item, e, lines, codes, ret, generics, expect):
-        if item.node.path == 'tensix.rs' and prim not in ('set_base', 'set_pack_base') and \
-                item.node.name in self.base_setters():
+        if item.node.path == 'tensix.rs' and prim not in ('set_base', 'set_pack_base', 'pack_at') and \
+                item.fq in self.base_setters():
             lines = lines + ['T.bases_lost()']
+        if item.node.path == 'tensix.rs' and item.fq not in PACK_SETTERS:
+            effect = self.packer_effects().get(item.fq)
+            if effect:
+                lines = lines + [f'T.packer_after({effect!r})']
         if item.fq == 'crate::hw::push' and e.path not in TRUSTED_FILES and e.args:
             arg = e.args[0]
             segs = arg.segs if arg.kind == 'struct_lit' else arg.segments if arg.kind == 'path' else []
             if segs and (segs[0] in RAW_L1 or segs[0] in RAW_L1_REFUSED):
                 self.refuse(e, f'push({segs[0]} ..) outside the trusted layer: an unpack or pack is written tti!(..), '
                                'which the replay gives its footprint')
+            if arg.kind != 'struct_lit':
+                # A word the replay can't read (a .word(), a constant, a computed u32) could be a pack or a counter
+                # write: outside the trusted layer, push takes an instruction's struct literal.
+                self.refuse(e, 'push(..) outside the trusted layer of something other than an instruction\'s struct '
+                               'literal: the replay reads its fields')
+            if segs and segs[-1] in PACK_WORDS:
+                return lines, f'(yield from T.tensix_word({segs[-1]!r}, {codes[0]}, {self.site(e)}))', 'unit'
         lines, code, t = self.primitive_code(prim, item, e, lines, codes, ret, generics, expect)
         # An argument with effects the primitive doesn't use still runs, first: `job.pack(..).wait()`'s receiver is
         # the work the wait waits for.
@@ -2658,6 +2776,17 @@ class Compiler:
             return lines, f'T.cfg({codes[0]}.d, ({codes[1]}) // 16 - 1, {s})', 'unit'
         if prim == 'set_pack_base':
             return lines, f'T.set_pack_base({codes[0]}, {s})', 'unit'
+        # The packer as the trusted layer drives it (PACK_SETTERS): the replay follows where each pack writes.
+        if prim == 'pack_format':
+            return lines, f'T.pack_format({codes[1]})', 'unit'  # pack_config(read_32b, fp32_out, l1_accumulate)
+        if prim == 'pack_format_f32_sfpu':
+            return lines, f"T.pack_format({codes[0]}.name == 'Fp32')", 'unit'  # setup_f32_sfpu(output)
+        if prim == 'pack_row_groups':
+            return lines, f'(yield from T.pack_row_groups({codes[0]}, {codes[1]}, {s}))', 'unit'
+        if prim == 'pack_at':
+            return lines, f'T.set_pack_base({codes[1]}, {s})', 'unit'
+        if prim in ('pack_rows', 'pack_rows_strided'):
+            return lines, f'(yield from T.{prim}({codes[2]}, {s}))', ret
         if prim == 'wall_clock':
             return lines, 'UNK', 'u32'  # timing: a branch on it is refused like one on data
         if prim == 'wait_reached':
@@ -2809,15 +2938,18 @@ class Compiler:
             op = '-' if name == 'saturating_sub' else '+'
             return lines, f'sat(({recv}) {op} ({a[0]}), {lo}, {hi})', intt
         if name == 'clamp':
+            if t in INT:
+                return lines, f'clamp({recv}, {a[0]}, {a[1]}, {s})', t
             return lines, f'min(max({recv}, {a[0]}), {a[1]})', t
         if name == 'pow':
-            return lines, self.mask(f'{recv} ** {a[0]}', intt), intt
+            return lines, self.checked(f'ipow({recv}, {a[0]}, {bits}, False)', intt, e,
+                                       f'ipow({recv}, {a[0]}, {bits}, True)'), intt
         if name == 'leading_zeros':
             return lines, f'({bits} - (({recv}) & {M[bits]:#x}).bit_length())', 'u32'
         if name == 'div_ceil':
             return lines, f'div_ceil({recv}, {a[0]}, {s})', intt
         if name == 'next_multiple_of' and not signed:
-            return lines, self.mask(f'div_ceil({recv}, {a[0]}, {s}) * ({a[0]})', intt), intt
+            return lines, self.checked(f'div_ceil({recv}, {a[0]}, {s}) * ({a[0]})', intt, e), intt
         if name in ('checked_div', 'checked_rem'):
             return lines, f'{name}({recv}, {a[0]}, {bits if signed else "None"})', ('opt', intt)
         if name == 'rotate_left':
@@ -2831,7 +2963,7 @@ class Compiler:
         if name == 'trailing_zeros':
             return lines, f'tz({recv}, {bits})', 'u32'
         if name == 'abs':
-            return lines, self.mask(f'abs({recv})', intt), t
+            return lines, self.checked(f'abs({recv})', intt, e) if t in INT else self.mask(f'abs({recv})', intt), t
         # Slices and arrays.
         if name in ('at', 'at_mut') and isinstance(t, tuple) and t[0] in ('array', 'slice'):
             if isinstance(t[1], tuple) and t[1][0] == 'atomic':
@@ -2903,6 +3035,8 @@ class Compiler:
                 st = unwrap_ref(et)
                 if st not in INT and isinstance(expect, str) and expect in INT:
                     st = expect
+                if st in INT and self.overflow_checks:
+                    return lines, f'isum({recv}, {INT[st]}, {s})', st
                 return lines, self.mask(f'isum({recv})', st), st
             if name == 'count':
                 return lines, f'len(list({recv}))', 'usize'

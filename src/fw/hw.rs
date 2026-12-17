@@ -149,7 +149,6 @@ pub fn cfg(reg: u32, value: u32) {
     wr32(TENSIX_CFG_BASE + reg * 4, value);
 }
 
-#[allow(dead_code)] // until tensix::Queued is used
 unsafe extern "C" {
     /// Defined nowhere: a reference fails the link.
     fn tensix_work_dropped_without_wait();
@@ -157,7 +156,6 @@ unsafe extern "C" {
 
 /// Called where queued Tensix work would be dropped unwaited (tensix::Queued's drop). Every waited path removes the
 /// call, so it is in the image only if a path never waits, and then the image doesn't link.
-#[allow(dead_code)] // until tensix::Queued is used
 #[inline(always)]
 pub fn unwaited_tensix_work() {
     // SAFETY: never runs: a reference to the undefined symbol fails the link.

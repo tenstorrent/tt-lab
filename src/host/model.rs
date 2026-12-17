@@ -619,11 +619,12 @@ impl Dump {
 fn dump(dump: &mut Option<Dump>, position: usize, layer: usize, name: &str, values: &[f32]) -> Result<(), String> {
     let Some(dump) = dump else { return Ok(()) };
     let filename = format!("p{position:06}.blk{layer:02}.{name}.f32");
-    let mut file = File::create(dump.directory.join(&filename)).map_err(|_| "cannot create tensor dump")?;
+    let path = dump.directory.join(&filename);
+    let mut file = File::create(&path).map_err(|e| format!("cannot create tensor dump {}: {e}", path.display()))?;
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    file.write_all(&bytes).map_err(|_| "cannot write tensor dump")?;
+    file.write_all(&bytes).map_err(|e| format!("cannot write tensor dump {}: {e}", path.display()))?;
     let line = format!("{filename}\tf32\t{}\n", values.len());
-    dump.manifest.write_all(line.as_bytes()).map_err(|_| "cannot update tensor dump manifest".into())
+    dump.manifest.write_all(line.as_bytes()).map_err(|e| format!("cannot update tensor dump manifest: {e}"))
 }
 
 impl<'a> Weights<'a> {

@@ -5,6 +5,7 @@
 use crate::constants::{TT_MVMUL_B_STRIDE_BYTES, TT_MVMUL_TILE_DIM};
 use crate::hw::{At, TENSIX_REGFILE_BASE, cfg, fence, push, rd32, rdf, unwaited_tensix_work, wr32, wrf};
 use crate::isa::*;
+pub use crate::isa::{PackAddrMod, Pacr};
 use crate::sfpu;
 use core::marker::PhantomData;
 
@@ -102,46 +103,6 @@ impl Unpacr {
     }
 }
 
-/// PACR with the supported fields only.
-#[derive(Clone, Copy)]
-pub struct Pacr {
-    pub addr_mod: u32, // the packer AddrMod (set_pack_addr_mod)
-    pub strided: bool, // DstAccessMode: read interfaces read rows 8 apart
-    pub rows: u32,     // ReadIntfSel: which of the group's four Dst rows to read; 0 reads all four
-    pub last: bool,
-}
-
-impl Pacr {
-    pub const ALL: Pacr = Pacr { addr_mod: 0, strided: false, rows: 0, last: false };
-
-    pub const fn word(self) -> u32 {
-        // ReadIntfSel values other than 0, 0b0001, 0b0011, 0b0101, 0b0111, 0b1010 and 0b1111 are
-        // UnsupportedFunctionality (checked when the word is a constant).
-        assert!(self.rows <= 15 && (0x84ABu32 >> self.rows) & 1 == 1 && self.addr_mod <= 3);
-        self.with_rows(self.rows)
-    }
-
-    /// The same PACR with a run-time row mask, unchecked.
-    #[inline(always)]
-    pub const fn with_rows(self, rows: u32) -> u32 {
-        PacrFields {
-            cfg_context: 0,
-            row_pad_zero: 0,
-            dst_access_mode: self.strided as u32,
-            addr_mode: self.addr_mod,
-            addr_cnt_context: 0,
-            zero_write: 0,
-            read_intf_sel: rows,
-            ovrd_thread_id: 0,
-            concat: 0,
-            ctxt_ctrl: 0,
-            flush: 0,
-            last: self.last as u32,
-        }
-        .word()
-    }
-}
-
 /// ADDR_MOD_AB_SEC / ADDR_MOD_DST_SEC: how Matrix and Vector Unit instructions with an AddrMod advance the RWCs.
 #[derive(Clone, Copy)]
 pub struct AddrMod {
@@ -172,23 +133,6 @@ impl AddrMod {
             self.srca_incr + ((self.srca_clear as u32) << 7) + (self.srcb_incr << 8) + ((self.srcb_clear as u32) << 15);
         let dst = self.dst_incr + (self.fidelity_incr << 13) + ((self.fidelity_clear as u32) << 15);
         (SetC16 { reg: 12 + index, value: ab }, SetC16 { reg: 28 + index, value: dst })
-    }
-}
-
-/// ADDR_MOD_PACK_SEC: how a PACR with an AddrMod advances the packer's source (Dst) and destination Y.
-#[derive(Clone, Copy)]
-pub struct PackAddrMod {
-    pub ysrc_incr: u32,
-    pub ysrc_clear: bool, // clears source Y and its carry register
-    pub ydst_incr: u32,
-}
-
-impl PackAddrMod {
-    pub const NONE: PackAddrMod = PackAddrMod { ysrc_incr: 0, ysrc_clear: false, ydst_incr: 0 };
-
-    pub const fn setc16(self, index: u32) -> SetC16 {
-        assert!(index <= 3 && self.ysrc_incr <= 15 && self.ydst_incr <= 15);
-        SetC16 { reg: 37 + index, value: self.ysrc_incr + ((self.ysrc_clear as u32) << 5) + (self.ydst_incr << 6) }
     }
 }
 
@@ -1260,6 +1204,12 @@ impl<'t, Out> TileJob<'t, Out> {
         tti!(SetAdcXx { adcs: ADC_UNPACK0, x_end: 255, x_start: 0 });
         tti!(SetAdc { adcs: ADC_UNPACK0, channel: Channel::Ch1, dim: Dim::Y, value: 0 }); // every tile to SrcA row 0
         TileJob { _t: PhantomData }
+    }
+
+    /// Later unpacks count their tiles from L1 address `l1_addr`, once the unpacks before are done.
+    pub fn rebase(&mut self, l1_addr: u32) {
+        tti!(StallWait { stall: STALL_THCON, wait: WAIT_UNPACK0 });
+        set_base_pipelined(Base::Unpack0, l1_addr);
     }
 
     /// Later unpacks read the first `values` of each tile only.

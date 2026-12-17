@@ -10,11 +10,18 @@ SECTIONS
         KEEP(*(.text.boot))
         boot_end = .;
         /* tt-metal's low L1 layout: a boot jump at 0, the NOC atomic return value at 4, the L1 barrier at 12, and at
-           0x10-0x1F the ARC firmware's throttle state (MEM_L1_ARC_FW_SCRATCH), which it writes at any time. */
+           0x10-0x1F the ARC firmware's throttle state (MEM_L1_ARC_FW_SCRATCH), which it writes at any time. The host
+           writes the boot code's SOFT_RESET_0 value at 8 (TT_BOOT_SOFT_RESET_ADDR), which tt-metal leaves unused. */
         . = 0x20;
+        /* The TRISCs' park and the start of an unused tile's BRISC (TT_PARK_END: lib.rs's boot code). */
+        KEEP(*(.text.park))
+        park_end = .;
+        . = TT_PARK_END;
+        KEEP(*(.text.start))
         *(.text*)
     }
     ASSERT(boot_end <= 4, "BRISC boot code is more than one jump")
+    ASSERT(park_end <= TT_PARK_END, "BRISC park code is past TT_PARK_END")
     .rodata : {
         *(.rodata*)
         *(.srodata*)
@@ -23,6 +30,7 @@ SECTIONS
         *(.data*)
         *(.sdata*)
     }
+    ASSERT(SIZEOF(.data) == 0, "a resident resume rewrites only .once; mutable statics must be zero-initialized (.bss)")
     /* _start zeroes [__bss_start, __bss_end). */
     .bss : {
         __bss_start = .;

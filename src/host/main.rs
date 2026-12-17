@@ -49,7 +49,7 @@ const USAGE: &str = concat!(
     "it; --stdio: one connection on stdin and stdout instead, for tests with no network), OpenAI Chat ",
     "Completions and Anthropic Messages on the model with one context of --context positions (default ",
     "131072) held on the device. --fake answers every request with a fixed reply, for tests without a ",
-    "model.\n",
+    "model. After 2 s with no request waiting, the chips rest until the next one.\n",
     "harmony: the Harmony prompt serve renders for a Chat Completions request (with --anthropic, a ",
     "Messages request) as tokens, or with --text as text; REQUEST.json may also set \"date\" and ",
     "\"model_identity\".\n",
@@ -90,7 +90,7 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, Error> {
     let opened = std::fs::File::open(path);
     let mut file = opened.map_err(|e| platform::os_error(&format!("cannot open {path}"), e))?;
     let mut text = Vec::new();
-    file.read_to_end(&mut text).map_err(|_| format!("cannot read {path}"))?;
+    file.read_to_end(&mut text).map_err(|e| platform::os_error(&format!("cannot read {path}"), e))?;
     Ok(text)
 }
 
@@ -427,9 +427,10 @@ fn serve(o: &Options, tokenizer: &Tokenizer) -> Result<i32, Error> {
     }
     let mut key = Vec::new();
     if let Some(path) = &o.api_key_file {
-        if let Ok(file) = std::fs::File::open(path) {
-            let _ = file.take(256).read_to_end(&mut key);
-        }
+        let opened = std::fs::File::open(path);
+        let file = opened.map_err(|e| platform::os_error(&format!("--api-key-file: cannot open {path}"), e))?;
+        let read = file.take(256).read_to_end(&mut key);
+        read.map_err(|e| platform::os_error(&format!("--api-key-file: cannot read {path}"), e))?;
         let length = key.len();
         while matches!(key.last(), Some(b'\n' | b'\r')) {
             key.pop();
@@ -636,7 +637,7 @@ fn rope_tables(positions: usize) -> (Vec<f32>, Vec<f32>) {
 
 /// Record `name`, checked: its format and shape.
 fn require_tensor(w: &DeviceWeights, name: &str, format: u32, shape: &[u64]) -> Result<usize, Error> {
-    let Some(i) = w.find(name) else { return Err(format!("missing weight tensor {name}")) };
+    let Some(i) = w.hf.find(name) else { return Err(format!("missing weight tensor {name}")) };
     let record = &w.hf.records[i];
     if record.format != format {
         return Err(format!("wrong weight tensor format {name}"));
@@ -736,6 +737,7 @@ impl<'a> DeviceProxy<'a> {
         inputs: &'a ProxyInputs<'a>,
         positions: usize,
         norm_shards: usize,
+        helper_runs: usize,
     ) -> DeviceProxy<'a> {
         let matrix = |i: usize| {
             let shape = &w.hf.records[i].shape;
@@ -781,7 +783,7 @@ impl<'a> DeviceProxy<'a> {
         let shards = norm_shards as u32;
         let norm_bounds = (0..=shards).map(|s| (tt_backend::residual_block_bound(s, shards) * tile) as usize).collect();
         let proxy = tt_backend::Proxy::new(model, positions, w.hf.config.experts);
-        let split = Split { norm_bounds, pieces: 1, halves: false, group_tiles: 0, split_count: 0, helper_runs: 0 };
+        let split = Split { norm_bounds, pieces: 1, halves: false, group_tiles: 0, split_count: 0, helper_runs };
         DeviceProxy { proxy, split }
     }
 
@@ -789,7 +791,6 @@ impl<'a> DeviceProxy<'a> {
         if token as usize >= VOCAB {
             return Err("device proxy token is out of range".into());
         }
-        self.split.helper_runs = platform::helpers()?.1 as usize;
         self.proxy.forward_token(token as usize, position, layer_limit, &self.split.layout());
         Ok(())
     }
@@ -868,9 +869,10 @@ struct HostProfile {
 /// The device's side of a run: the placement, the layers its commands run, the embedding's record, each layer's
 /// descriptor as written (its KV cache pieces, for --check), each chip's RoPE tables, each shard's prefill staging,
 /// the host memory the chips' DMA reads the embedding from (a copy on silicon with several chips) and writes the logits
-/// to, and the timings.
+/// to, the firmware's image, and the timings.
 struct Device {
     mesh: Mesh,
+    image: &'static [u8],
     layers: usize,
     embeddings: usize,
     descriptors: Vec<Layer>,
@@ -914,10 +916,15 @@ impl Device {
     fn start(w: &mut DeviceWeights, mesh: &Mesh, t: &Tensors, layer_count: usize) -> Result<Device, Error> {
         use constants::*;
         let positions = t.rope_cosines.len() / HALF_HEAD;
+        let experts = w.hf.config.experts as u32;
+        let Some(&(_, _, image)) = BRISC_IMAGES.iter().find(|&&(s, e, _)| s == mesh.shards && e == experts) else {
+            return Err(format!("no BRISC image for this model on {} tiles", mesh.shards));
+        };
         let logits_storage = vec![0.0f32; (align_up(VOCAB * 4, 4096) + 4096) / 4];
         let logits_at = (align_up(logits_storage.as_ptr() as usize, 4096) - logits_storage.as_ptr() as usize) / 4;
         let mut d = Device {
             mesh: *mesh,
+            image,
             layers: layer_count,
             embeddings: t.embeddings,
             descriptors: vec![Layer::default(); layer_count],
@@ -983,16 +990,12 @@ impl Device {
             stage_offsets: d.stage.map(|r| r.offset),
         };
         backend_ok(tt_backend::write_token_config(mesh, &config))?;
-        let experts = w.hf.config.experts as u32;
-        let Some(&(_, _, image)) = BRISC_IMAGES.iter().find(|&&(s, e, _)| s == mesh.shards && e == experts) else {
-            return Err(format!("no BRISC image for this model on {} tiles", mesh.shards));
-        };
         // Writes through one window can land out of order (the PCIe tile sends them on dynamic NoC VCs), and a read
         // through the window is answered only after them.
         for channel in 0..(mesh.chips * tt_backend::DRAM_CHANNELS) as u32 {
             platform::read_dram(channel, 0, &mut [0; 4])?;
         }
-        tt_backend::start_firmware(mesh, image);
+        tt_backend::start_firmware(mesh, image, false);
         Ok(d)
     }
 
@@ -1233,7 +1236,8 @@ fn with_runtime(
 fn firmware_check(run: &RunOptions, prompts: &[Prompt], layer_limit: usize) -> Result<(), Error> {
     use constants::*;
     let chunk = resolve_prefill_chunk(run.prefill_chunk)?;
-    if prompts.iter().any(|p| p.limit == 0) && !check_residual()? {
+    let residual = check_residual()?;
+    if prompts.iter().any(|p| p.limit == 0) && !residual {
         return Err("--check with -n 0 checks the residual, which TTLAB_CHECK_RESIDUAL=0 turns off".into());
     }
     let mut w = DeviceWeights::open(run.hf_path)?;
@@ -1253,7 +1257,7 @@ fn firmware_check(run: &RunOptions, prompts: &[Prompt], layer_limit: usize) -> R
         let w = &*w;
         let inputs = ProxyInputs::new(w);
         let norm_shards = if mesh.chips > 1 { 1 } else { mesh.shards / mesh.chips };
-        let mut proxy = DeviceProxy::new(w, &tensors, &inputs, capacity, norm_shards);
+        let mut proxy = DeviceProxy::new(w, &tensors, &inputs, capacity, norm_shards, mesh.helper_runs as usize);
         proxy.split.pieces = (mesh.shards / TT_GPT_OSS_KV_HEADS as usize).max(1);
         let partners = mesh.shards > TT_GPT_OSS_KV_HEADS as usize;
         let (mut command_seconds, mut proxy_logits_seconds, mut kv_seconds) = (0.0, 0.0, 0.0);
@@ -1276,7 +1280,7 @@ fn firmware_check(run: &RunOptions, prompts: &[Prompt], layer_limit: usize) -> R
             let seconds = begin.elapsed().as_secs_f64();
             proxy.split.halves = chunk == 1 && partners;
             // A prefill command's batches of TT_MVMUL_ROWS_MAX tokens split their positions over each shard's group.
-            proxy.split.group_tiles = if chunk == 1 { 0 } else { 1 + platform::helpers()?.0 };
+            proxy.split.group_tiles = if chunk == 1 { 0 } else { 1 + mesh.helpers };
             let rows = TT_MVMUL_ROWS_MAX as usize;
             for i in 0..count {
                 proxy.split.split_count = first + count.min((i / rows + 1) * rows);
@@ -1294,7 +1298,6 @@ fn firmware_check(run: &RunOptions, prompts: &[Prompt], layer_limit: usize) -> R
             let _ = writeln!(out, "{at} command {seconds:.6} s, {what} exact");
             if first == tokens.len() && logits {
                 proxy_logits_seconds += proxy.finish_logits();
-                let residual = check_residual()?;
                 if residual {
                     exact_residual(mesh.shards, proxy.proxy.x(), first - 1, layers)?;
                 }
@@ -1325,7 +1328,7 @@ fn firmware_check(run: &RunOptions, prompts: &[Prompt], layer_limit: usize) -> R
             exact_kv_cache(&device.descriptors, mesh.shards, &proxy.proxy, position, position + 1)?;
             kv_seconds += kv_begin.elapsed().as_secs_f64();
             let logits_seconds = proxy.finish_logits();
-            if check_residual()? {
+            if residual {
                 exact_residual(mesh.shards, proxy.proxy.x(), position, layers)?;
             }
             exact("logits", device.logits(), proxy.proxy.logits(), position, layers)?;
@@ -1333,7 +1336,7 @@ fn firmware_check(run: &RunOptions, prompts: &[Prompt], layer_limit: usize) -> R
             command_seconds += seconds;
             proxy_logits_seconds += logits_seconds;
             checked += 1;
-            let exact = if check_residual()? { "KV cache, residual and logits" } else { "KV cache and logits" };
+            let exact = if residual { "KV cache, residual and logits" } else { "KV cache and logits" };
             let _ = writeln!(out, "  {exact} exact");
         }
         tt_backend::stop_firmware(mesh);
@@ -1389,7 +1392,7 @@ fn proxy_check(hf_path: &str, tokens: &[u32], layer_limit: usize) -> Result<(), 
     let count = tokens.len();
     let tensors = Tensors::new(&w, count)?;
     let inputs = ProxyInputs::new(&w);
-    let mut proxy = DeviceProxy::new(&w, &tensors, &inputs, count, 1);
+    let mut proxy = DeviceProxy::new(&w, &tensors, &inputs, count, 1, platform::helper_runs()? as usize);
     let weights = model::Weights::from_hf(&w.hf)?;
     let mut reference = model::Model::new(weights, count, "", 1)?;
     reference.limit_layers(layers)?;
@@ -1446,7 +1449,7 @@ fn proxy_generation(hf_path: &str, tokenizer: &Tokenizer, prompt: &Prompt) -> Re
     let capacity = prompt.tokens.len() + prompt.limit;
     let tensors = Tensors::new(&w, capacity)?;
     let inputs = ProxyInputs::new(&w);
-    let mut proxy = DeviceProxy::new(&w, &tensors, &inputs, capacity, 1);
+    let mut proxy = DeviceProxy::new(&w, &tensors, &inputs, capacity, 1, platform::helper_runs()? as usize);
     let begin = Instant::now();
     for (position, &token) in prompt.tokens.iter().enumerate() {
         proxy.forward_token(token, position, layers)?;
@@ -1469,7 +1472,8 @@ struct DeviceEngine {
     context: usize,
     prefill_chunk: usize,
     device: Device,
-    logits: bool, // the last call's logits are the device's (a prefill without them leaves none)
+    logits: bool,  // the last call's logits are the device's (a prefill without them leaves none)
+    resting: bool, // between rest and the next call
 }
 
 impl DeviceEngine {
@@ -1485,7 +1489,9 @@ impl DeviceEngine {
             Device::start(&mut weights, &mesh, &tensors, layers)
         })();
         match started {
-            Ok(device) => Ok(DeviceEngine { _weights: weights, context, prefill_chunk, device, logits: false }),
+            Ok(device) => {
+                Ok(DeviceEngine { _weights: weights, context, prefill_chunk, device, logits: false, resting: false })
+            }
             Err(message) => {
                 abort_runtime(&mesh);
                 Err(message)
@@ -1499,11 +1505,27 @@ impl DeviceEngine {
         }
         Ok(())
     }
+
+    /// The device resumed if it is resting: the chips at full power and the firmware started again over the image the
+    /// rest kept in L1, on the same weights and KV caches.
+    fn wake(&mut self) -> Result<(), Error> {
+        if self.resting {
+            let begin = Instant::now();
+            platform::wake(&self.device.mesh)?;
+            tt_backend::start_firmware(&self.device.mesh, self.device.image, true);
+            self.resting = false;
+            eprintln!("serve: resumed in {:.1} ms", begin.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for DeviceEngine {
     fn drop(&mut self) {
-        tt_backend::stop_firmware(&self.device.mesh);
+        // A resting chip's tiles are already in reset and may be clock gated: not to be touched.
+        if !self.resting {
+            tt_backend::stop_firmware(&self.device.mesh);
+        }
         platform::close();
     }
 }
@@ -1527,18 +1549,26 @@ impl serve::Engine for DeviceEngine {
     }
     fn prefill(&mut self, tokens: &[u32], position: usize, logits: bool) -> Result<(), Error> {
         self.check(tokens.len(), position)?;
+        self.wake()?;
         self.device.prefill_tokens(tokens, position, self.prefill_chunk, logits)?;
         self.logits = logits;
         Ok(())
     }
     fn decode(&mut self, token: u32, position: usize) -> Result<(), Error> {
         self.check(1, position)?;
+        self.wake()?;
         self.device.token(token, position, true, false)?;
         self.logits = true;
         Ok(())
     }
     fn logits(&self) -> &[f32] {
         if self.logits { self.device.logits() } else { &[] }
+    }
+    fn rest(&mut self) -> Result<(), Error> {
+        // Resting from here on even if the device refused part of it: the next call's resume starts the firmware again.
+        self.resting = true;
+        tt_backend::stop_firmware(&self.device.mesh);
+        platform::rest(&self.device.mesh)
     }
 }
 

@@ -273,9 +273,10 @@ def rust(fragments, isa):
         for i in f.code:
             note = f' // {i.note}' if i.note else ''
             if i.runtime and i.name == 'SFPLOADI' and i.fields[1] == 10:
-                # The low half of a run-time immediate: the instruction's upper half word with the value's lower one.
+                # The low half of a run-time immediate: a Low16 load of the value's low 16 bits, a typed instruction.
                 low = instruction('SFPLOADI', [i.fields[0], 10, 0], consts)
-                lines.append(f'    push(pack_u16({rust_expr(i.fields[2], consts)}, {low}.word() >> 16));{note}')
+                assert low.endswith('imm: 0 }'), low
+                lines.append(f'    push({low[:-3]}({rust_expr(i.fields[2], consts)}) & 0xFFFF }});{note}')
             else:
                 lines.append(f'    {"push" if i.runtime else "tti!"}({instruction(i.name, i.fields, consts)});{note}')
         lines.append('}')
@@ -285,7 +286,7 @@ def rust(fragments, isa):
             '#![allow(clippy::identity_op, clippy::erasing_op, clippy::double_parens, dead_code, unused_imports, '
             'unused_parens)]',
             'use crate::hw::push;', f'use crate::isa::{{{", ".join(sorted(used, key=lambda n: (n.isupper(), n)))}}};',
-            'use crate::tensix::pack_u16;', '']
+            '']
     return '\n'.join(head + lines) + '\n'
 
 
@@ -1222,7 +1223,7 @@ class Tests(unittest.TestCase):
         for i in fragment.code:
             fields = [self.value(x, values) for x in i.fields]
             if i.name == "SFPLOADI":
-                fields[2] &= 0xFFFF  # the 16-bit immediate (pack_u16 takes the low half)
+                fields[2] &= 0xFFFF  # the 16-bit immediate (the Low16 load masks it)
             result.append((i.name, fields, i.runtime))
         return result
 
@@ -1961,8 +1962,7 @@ def f(a):
             "    push(SfpStore { lreg: 0, format: " + line + "0, dst_addr: ((0i64 + 1i64 * (row as i64) + 1i64 * "
             "(BASE as i64))) as u32 }); // line 4",
             "    push(SfpLoadI { lreg: 0, format: ImmFormat::High16, imm: (((bits) + (1)) >> 16) }); // line 5",
-            "    push(pack_u16(((bits) + (1)), SfpLoadI { lreg: 0, format: ImmFormat::Low16, imm: 0 }.word() >> 16));"
-            " // line 5",
+            "    push(SfpLoadI { lreg: 0, format: ImmFormat::Low16, imm: (((bits) + (1))) & 0xFFFF }); // line 5",
             "    push(SfpStore { lreg: 0, format: " + line + "0, dst_addr: ((row) - (1)) }); // line 5",
             "}"])
 
