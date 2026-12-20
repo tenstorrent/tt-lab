@@ -62,11 +62,6 @@ const DRAM_MRISC_PORTS_PRE: i64 = 2;
 const PCIE_NODE_ID_BAR: u32 = 0x1FD04044; // the PCIe tile's NIU NODE_ID, all ones when the PCIe path is dead
 const PCIE_NIU_CFG_BAR: u32 = 0x1FD04100;
 
-// The ARC firmware's L1 wipe at every boot and board reset sends 96 non-posted multicast packets from the first
-// Tensix with its clock on over NOC 0 with transaction ID 0, each acked by the other T - 1 tiles, so that counter is
-// left at 96 x (2 - T) mod 256 (192 for 120 tiles) with nothing outstanding; it is read as 0.
-const WIPE_PACKETS: u32 = 96;
-
 const T6_X: [u32; 14] = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16];
 const ETH_X: [u32; 14] = [1, 16, 2, 15, 3, 14, 4, 13, 5, 12, 6, 11, 7, 10]; // row 1, in port order
 // DRAM channel c's three endpoints (physical NOC 0 coordinates) and the one tt-metal uses for NOC 0 (the MRISC port
@@ -611,18 +606,17 @@ impl Chip {
         Ok(())
     }
 
-    /// Tile i's 16 per-ID outstanding NOC request counts on NOC `noc`, the boot wipe's residue read as 0; any nonzero.
-    fn outstanding(&mut self, i: usize, noc: u32) -> Option<[u32; 16]> {
+    /// Tile i's 16 per-ID NOC request counts on both NOCs, as they are: they move while a request is in flight; a
+    /// count that holds still is a leftover, or a request stuck for good.
+    fn counts(&mut self, i: usize) -> [[u32; 16]; 2] {
         let (x, y) = self.tiles[i];
-        let mut out = [0u32; 16];
-        for (id, o) in out.iter_mut().enumerate() {
-            *o = self.dev.rd32(x, y, niu(noc) + REQS_OUTSTANDING_ID + (4 * id as u64));
+        let mut out = [[0u32; 16]; 2];
+        for (noc, ids) in out.iter_mut().enumerate() {
+            for (id, o) in ids.iter_mut().enumerate() {
+                *o = self.dev.rd32(x, y, niu(noc as u32) + REQS_OUTSTANDING_ID + (4 * id as u64));
+            }
         }
-        let wipe = WIPE_PACKETS.wrapping_mul(2u32.wrapping_sub(self.tiles.len() as u32)) & 0xFF;
-        if noc == 0 && i == 0 && out[0] == wipe {
-            out[0] = 0;
-        }
-        out.iter().any(|&v| v != 0).then_some(out)
+        out
     }
 
     /// True if (x, y)'s NIU answers with its own coordinates (else it is reported and skipped).
@@ -635,25 +629,26 @@ impl Chip {
         true
     }
 
-    /// The read-only check: every Tensix has its RISCs held, no NOC request outstanding and no command buffer busy;
+    /// The read-only check: every Tensix has its RISCs held, no NOC request in flight and no command buffer busy;
     /// with `eth_dram`, every Ethernet port that reports up has a moving base firmware heartbeat, and each DRAM tile's
     /// NIU mode is reported. A RISC register of a tile whose clock is off is never read (that read times out and
     /// blocks the NOC).
     fn check(&mut self, eth_dram: bool) -> Result<(), String> {
         let mut p = Problems::default();
+        let before: Vec<[[u32; 16]; 2]> = (0..self.tiles.len()).map(|i| self.counts(i)).collect();
         for i in 0..self.tiles.len() {
             let (x, y) = self.tiles[i];
             let sr = self.dev.rd32(x, y, SOFT_RESET_0);
             if sr & ALL_RISC != ALL_RISC {
                 p.add(format!("chip {} ({x},{y}) RISCs running: SOFT_RESET_0=0x{sr:x}", self.n));
             }
+            let after = self.counts(i);
             for noc in 0..2 {
-                if let Some(o) = self.outstanding(i, noc) {
-                    let n = self.n;
-                    p.add(format!(
-                        "chip {n} ({x},{y}) NOC{noc} outstanding per ID [{}, {}, {}, {}, ...]",
-                        o[0], o[1], o[2], o[3]
-                    ));
+                // The two reads are a chip sweep apart (a few ms); a request's round trip is microseconds.
+                let (was, is) = (before[i][noc as usize], after[noc as usize]);
+                if let Some(id) = (0..16).find(|&id| is[id] != was[id]) {
+                    let (n, was, is) = (self.n, was[id], is[id]);
+                    p.add(format!("chip {n} ({x},{y}) NOC{noc} ID {id} count {was} -> {is}: requests in flight"));
                 }
                 for b in 0..4 {
                     let cmd = self.dev.rd32(x, y, niu(noc) + CMD_CTRL + (0x800 * b));
@@ -824,16 +819,19 @@ fn discover_all(chips: &mut [Chip]) -> Result<(), (i32, String)> {
     Ok(())
 }
 
-/// Wait up to 100 ms for every Tensix NIU of every chip to have no request outstanding; the number still busy.
+/// Wait up to 100 ms for every Tensix NIU of every chip to be quiet (its counts unchanged between reads); the number
+/// of tiles still changing, 0 when quiet.
 fn drain(chips: &mut [Chip]) -> u32 {
     let t0 = now();
+    let mut prev: Vec<Vec<[[u32; 16]; 2]>> =
+        chips.iter_mut().map(|c| (0..c.tiles.len()).map(|i| c.counts(i)).collect()).collect();
     loop {
         let mut busy = 0;
-        for c in chips.iter_mut() {
-            for i in 0..c.tiles.len() {
-                let any0 = c.outstanding(i, 0).is_some();
-                let any1 = c.outstanding(i, 1).is_some();
-                busy += (any0 || any1) as u32;
+        for (c, p) in chips.iter_mut().zip(prev.iter_mut()) {
+            for (i, last) in p.iter_mut().enumerate() {
+                let counts = c.counts(i);
+                busy += (counts != *last) as u32;
+                *last = counts;
             }
         }
         if busy == 0 || now() - t0 > 0.1 {
@@ -1436,7 +1434,7 @@ fn l1_zero(chips: &mut [Chip], blob: &[u32]) -> Result<(), String> {
     hold_all_tiles(chips);
     let busy = drain(chips);
     if busy != 0 {
-        return Err(problem(format!("{busy} Tensix with NOC requests outstanding after 100 ms")));
+        return Err(problem(format!("{busy} Tensix with NOC traffic still moving after 100 ms")));
     }
     let jobs = all_tiles_jobs(chips, params(MODE_DRAM, SELF, 0xFFFFFFFF, L1_BLOB_END, L1_BYTES - L1_BLOB_END, L1_ZBUF));
     let mut p = Problems::default();
@@ -1491,7 +1489,7 @@ fn tile_reset(chips: &mut [Chip]) -> Result<(), String> {
     risc_resets_all(chips, 0);
     let busy = drain(chips);
     if busy != 0 {
-        return Err(problem(format!("{busy} Tensix with NOC requests outstanding before the tile reset; not reset")));
+        return Err(problem(format!("{busy} Tensix with NOC traffic still moving before the tile reset; not reset")));
     }
     arc_all(chips, MSG_TOGGLE_TENSIX_RESET, 0)?;
     arc_all(chips, MSG_REINIT_TENSIX, 0)?;
