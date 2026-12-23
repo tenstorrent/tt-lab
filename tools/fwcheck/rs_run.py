@@ -1,14 +1,19 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run fuzz programs through the checker's front end (rs_parse + rs_compile), as a replay would, and return each
-entry's value. Pure Python: the checker directory and the source text come in as arguments.
+"""Run fuzz programs through the checker's front end, compiled from the program's LLBC as a replay would, and return
+each entry's value. Pure Python: the checker directory comes in as an argument.
 
-run(src_text, entries) -> {entry: ('ok', text) | ('refused', 'file:line: msg') | ('panic', msg) | ('crash', msg)}
+run(entries, llbc, overflow_checks) -> {entry: ('ok', text) | ('refused', 'file:line: msg') | ('panic', msg) |
+                                       ('crash', msg)}
   entries: paths like 'p3::fuzz_main'; each must be a function of no arguments returning an integer (u64), which is
-  printed as Rust prints it, so the comparison with the rustc-built program is textual.
+  printed as Rust prints it, so the comparison with the rustc-built program is textual; `llbc`: the program's
+  llbc_compile.Llbc; overflow_checks: as the program was built (its header's `// overflow-checks: on`).
+
+python3 rs_run.py REGRESS DIR: each case of REGRESS (regress.rs) as DIR/L<line>.rs, for Charon (rules.py).
 """
 
+import os
 import sys
 import types
 
@@ -19,8 +24,8 @@ def load(checker_dir):
     global _ck
     if checker_dir not in sys.path:
         sys.path.insert(0, checker_dir)
-    import rs_compile, rs_rt, rs_parse  # noqa: E401
-    _ck = types.SimpleNamespace(rs_compile=rs_compile, rs_rt=rs_rt, rs_parse=rs_parse)
+    import rs_compile, rs_rt  # noqa: E401
+    _ck = types.SimpleNamespace(rs_compile=rs_compile, rs_rt=rs_rt)
     return _ck
 
 
@@ -43,30 +48,35 @@ def show(v):
     return str(v)
 
 
-def run(src_text, entries, features=(), overflow_checks=False):
-    rc, rt, rp = _ck.rs_compile, _ck.rs_rt, _ck.rs_parse
+def cases(text):
+    """regress.rs's cases, each as (its first line, its text after blank lines up to that line), so that a refusal names
+    the file's line."""
+    lines = text.split('\n')
+    starts = []
+    for i, line in enumerate(lines):
+        j = i
+        while lines[j].startswith('//'):
+            j += 1
+        if j > i and not lines[i - 1] and lines[j].startswith('mod '):
+            starts.append(i)
+    return [(a + 1, '\n' * a + '\n'.join(lines[a:b])) for a, b in zip(starts, starts[1:] + [len(lines)])]
+
+
+def run(entries, llbc, overflow_checks=False):
+    rc, rt = _ck.rs_compile, _ck.rs_rt
     out = {}
-    try:
-        crate = rc.Crate('/fz', '/fz/gen', list(features), lambda path: src_text)
-    except rp.Refusal as r:
-        return {e: ('refused', str(r)) for e in entries}
-    except Exception as x:  # noqa: BLE001
-        return {e: ('crash', f'load: {type(x).__name__}: {x}') for e in entries}
     for entry in entries:
         sites = []
         try:
-            c = rc.Compiler(crate, sites, overflow_checks=overflow_checks)
+            c = rc.Compiler(sites, llbc, overflow_checks=overflow_checks)
             c.env.update(rt.names())
-            c.env.update({'UNK': rc.UNK, 'NONE': rc.NONE, 'Opt': rc.Opt, 'LRef': rc.LRef,
-                          'PlaceRef': rc.PlaceRef, 'EnumVal': rc.EnumVal, 'cp': rc.cp, 'Slice': rc.Slice})
-            item = crate.resolve(crate.root, entry.split('::'))
-            if item is None:
+            if f'crate::{entry}' not in llbc.by_fq:
                 out[entry] = ('crash', f'no entry {entry}')
                 continue
-            fn = c.fn_name(item)
+            fn = c.fn_name(llbc.item(c, f'crate::{entry}'))
             c.compile_all()
             f = c.env[fn.name]
-        except rp.Refusal as r:
+        except rc.Refusal as r:
             out[entry] = ('refused', str(r))
             continue
         except Exception as x:  # noqa: BLE001
@@ -77,7 +87,7 @@ def run(src_text, entries, features=(), overflow_checks=False):
             out[entry] = ('ok', show(v))
         except rt.FirmwareError as x:
             out[entry] = ('panic', f'{x}')
-        except (rt.MatchError, ZeroDivisionError, IndexError, AssertionError, getattr(rt, "DivOverflow", ZeroDivisionError)) as x:
+        except (rt.DivOverflow, ZeroDivisionError, IndexError, AssertionError) as x:
             out[entry] = ('panic', f'{type(x).__name__}: {x}')
         except rc.DataControl:
             out[entry] = ('crash', 'run: DataControl')
@@ -86,3 +96,17 @@ def run(src_text, entries, features=(), overflow_checks=False):
         except Exception as x:  # noqa: BLE001
             out[entry] = ('crash', f'run: {type(x).__name__}: {x}')
     return out
+
+
+def main():
+    regress, out = sys.argv[1:3]
+    os.makedirs(out, exist_ok=True)
+    with open(regress) as f:
+        text = f.read()
+    for line, case in cases(text):
+        with open(os.path.join(out, f'L{line}.rs'), 'w') as f:
+            f.write(case)
+
+
+if __name__ == '__main__':
+    main()

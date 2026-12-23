@@ -24,7 +24,7 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rs_compile  # noqa: E402
 import rs_rt  # noqa: E402
-from rs_compile import UNK, Unk, DataControl, LRef  # noqa: E402
+from rs_compile import UNK, Unk, DataControl  # noqa: E402
 
 M32 = 0xFFFFFFFF
 MMIO = 0xFF000000  # addresses from here up are registers, not L1
@@ -369,6 +369,11 @@ class Engine:
                         except IndexError as e:
                             self.error(f'{self.names[p]} {self.mesh.fw.rust_where(e.__traceback__)}: an index out of '
                                        'bounds (the firmware panics: the tile stops)')
+                            done[p] = True
+                            break
+                        except (ZeroDivisionError, rs_rt.DivOverflow) as e:
+                            self.error(f'{self.names[p]} {self.mesh.fw.rust_where(e.__traceback__)}: a division by '
+                                       'zero or overflow (the firmware panics: the tile stops)')
                             done[p] = True
                             break
                         if ops[p][0] == 'spin' and self.mesh.idle(p, ops[p], self):
@@ -941,16 +946,6 @@ class Tile:
     def lset(self, ref, value, site):
         yield from self.wr(ref.addr, ref.lay[1] // 8, value, site)
 
-    def dmethod(self, recv, name, args, site):
-        if type(recv) is LRef and recv.lay[0] == 'word':
-            if name == 'get':
-                return (yield from self.lget(recv, site))
-            if name == 'set':
-                return (yield from self.lset(recv, args[0], site))
-            if name == 'addr':
-                return recv.addr
-        raise CheckError(f'{self.mesh.sites[site]}: .{name}() on {recv!r}')
-
     def peek(self, addr, size, site):
         """A read in a wait loop's condition: the current value, noted for the engine."""
         if addr >= MMIO:
@@ -960,9 +955,6 @@ class Tile:
 
     def lpeek(self, ref, site):
         return self.peek(ref.addr, ref.lay[1] // 8, site)
-
-    def dpeek(self, recv, site):
-        return self.lpeek(recv, site)
 
     def fence(self):
         self.l0.clear()

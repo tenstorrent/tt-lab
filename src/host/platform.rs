@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::constants::{
-    TT_BOOT_SOFT_RESET_ADDR, TT_GPT_OSS_VOCAB, TT_HELPER_RUNS_DEFAULT, TT_HELPERS, TT_L1_ARC_FW_SCRATCH_ADDR,
-    TT_L1_ARC_FW_SCRATCH_SIZE, TT_MAX_SHARDS, TT_PARK_END,
+    TT_BOOT_SOFT_RESET_ADDR, TT_GPT_OSS_VOCAB, TT_HELPER_RUNS_DEFAULT, TT_L1_ARC_FW_SCRATCH_ADDR,
+    TT_L1_ARC_FW_SCRATCH_SIZE, TT_MAX_HELPERS, TT_MAX_SHARDS, TT_PARK_END, helpers,
 };
 use crate::tt_backend::{BRISC_RESET, IdleTiles, Mesh};
 
@@ -297,6 +297,7 @@ const IOCTL_SET_POWER_STATE: u64 = 0xFA0F;
 const MAPPING_UNUSED: u32 = 0;
 const MAPPING_RESOURCE0_UC: u32 = 1;
 const MAPPING_RESOURCE2_WC: u32 = 6;
+const DEVICE_INFO_DMA_NONCOHERENT: u16 = 1;
 
 #[repr(C)]
 #[derive(Default)]
@@ -310,7 +311,7 @@ struct DeviceInfo {
     bus_dev_fn: u16,
     max_dma_buf_size_log2: u16,
     pci_domain: u16,
-    reserved: u16,
+    flags: u16,
 }
 
 #[repr(C)]
@@ -484,6 +485,25 @@ fn open_device(id: u32) -> Result<Device, String> {
     }
     if device.device_id != 0xb140 {
         return Err("unsupported PCI device id; only Blackhole is supported by --device".into());
+    }
+    // Only a translating IOMMU domain confines the device's DMA.
+    let bdf = device.bus_dev_fn;
+    let sysfs = format!(
+        "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{:x}/iommu_group/type",
+        device.pci_domain,
+        bdf >> 8,
+        (bdf >> 3) & 0x1F,
+        bdf & 7
+    );
+    let group = std::fs::read_to_string(&sysfs)
+        .map_err(|e| os_error(&format!("{path}: no IOMMU group; tt-lab needs the host IOMMU on"), e))?;
+    let domain = group.trim();
+    if !matches!(domain, "DMA" | "DMA-FQ") {
+        return Err(format!("{path}: IOMMU domain {domain}; tt-lab needs the IOMMU translating, not off or iommu=pt"));
+    }
+    // The device's DMA doesn't snoop the CPU's caches (drivers before 2.13 never say so).
+    if device.flags & DEVICE_INFO_DMA_NONCOHERENT != 0 {
+        return Err(format!("{path}: the host's DMA isn't cache-coherent; tt-lab doesn't support such hosts"));
     }
     set_power(&file, POWER_FULL)?;
     // Every TLB window tt-lab configures, allocated to this file: the driver's record of the windows it uses. The
@@ -1106,9 +1126,9 @@ const _: () = assert!(shards_hold());
 const BAR4_FIRST_TLB: u32 = 202;
 /// Helpers a shard at most: each takes two BAR0 windows a local shard past the idle tiles', below BAR4's.
 const MAX_HELPERS: usize = (BAR4_FIRST_TLB as usize - PARTNER_WINDOW as usize) / (2 * TILES_PER_CHIP);
-const _: () = assert!(TT_HELPERS as usize <= MAX_HELPERS);
+const _: () = assert!(TT_MAX_HELPERS as usize <= MAX_HELPERS);
 /// The BAR0 windows in use: the shards', the two idle tiles' and the helpers'.
-const BAR0_TLBS: u32 = PARTNER_WINDOW as u32 + 2 * (TT_HELPERS * TILES_PER_CHIP as u32);
+const BAR0_TLBS: u32 = PARTNER_WINDOW as u32 + 2 * (TT_MAX_HELPERS * TILES_PER_CHIP as u32);
 /// The physical Tensix columns.
 const COLUMNS: [u32; 14] = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16];
 
@@ -1278,14 +1298,14 @@ pub fn place(shards: usize) -> Result<Mesh, String> {
     let mut mesh = Mesh {
         shards,
         chips,
-        helpers: TT_HELPERS as usize,
+        helpers: helpers(shards as u32) as usize,
         helper_runs: helper_runs()?,
         rows: SHARD_ROWS,
         channel_coords: CHANNEL_COORDS,
         shard_channels: SHARD_CHANNELS,
         shard_endpoints: SHARD_ENDPOINTS,
         worker_columns: [1; MAX_CHIPS],
-        helper_columns: [[0; TT_HELPERS as usize]; MAX_CHIPS],
+        helper_columns: [[0; TT_MAX_HELPERS as usize]; MAX_CHIPS],
         peer_bars: info.peer_bars,
     };
     configure_tile_windows(&mesh)?;

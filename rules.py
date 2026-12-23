@@ -57,6 +57,19 @@ def rules(ctx):
     ctx.rule('_out/fw/gen/sfpu.rs', ['tools/sfpu.py', 'src/fw/kernels.sfpu', 'src/fw/isa.rs'],
              cmd=['python3', 'tools/sfpu.py', 'src/fw/kernels.sfpu', 'src/fw/isa.rs', '-o', '_out/fw/gen/sfpu.rs'])
 
+    # Charon (docs/tools.md) at CHARON_PATH: its release in charon/, and the nightly Rust it runs on under rustup/ and
+    # cargo/. It writes a crate as LLBC (rustc's MIR of every function, as JSON) for fwcheck: the firmware for
+    # riscv32imac with F (hw.rs's float asm), a target Rust ships a core for, with a debug build's overflow checks
+    # and, as the release builds, no debug assertions.
+    charon_path = ctx.env.get('CHARON_PATH', ctx.path.expanduser('~/charon-nightly-2026.12.20'))
+    charon = ['/usr/bin/env', f'RUSTUP_HOME={charon_path}/rustup',
+              f'PATH={charon_path}/charon:{charon_path}/cargo/bin:/usr/bin:/bin', 'charon', 'rustc', '--sysroot',
+              'default', '--no-dedup-serialized-ast', '--raw-consts', '--reconstruct-fallible-operations',
+              '--reconstruct-asserts', '--hide-marker-traits']
+    charon_rustc = ['--edition=2024', '--target', 'riscv32imac-unknown-none-elf', '-C', 'target-feature=+f',
+                    '-C', 'overflow-checks=on', '-C', 'debug-assertions=off', '-C', 'panic=abort', '--crate-type',
+                    'lib', '--crate-name', 'brisc']
+
     for name, image_features in brisc_images.items():
         image = f'_out/brisc_{name}'
         # Each image's library in its own directory: rustc names its temporaries by crate.
@@ -69,13 +82,24 @@ def rules(ctx):
                  cmd=[rust_lld, '-flavor', 'gnu', '-T', 'src/fw/brisc.ld', '--gc-sections', '-o', f'{image}.elf',
                       lib])
         ctx.rule(f'{image}.bin', f'{image}.elf', cmd=[*rust_objcopy, '-O', 'binary', f'{image}.elf', f'{image}.bin'])
+    # Each image's crate for fwcheck, and the 20b_1chip image's profile build (test_fwcheck's test_profile_build).
+    # Charon writes no dep-info, so the depfile lists src/fw's sources and the generated module.
+    for name, image_features in [*brisc_images.items(), ('20b_1chip_profile', ['profile'])]:
+        llbc = f'_out/fw/{name}/brisc.llbc'
+        argv = [*charon, '--dest-file', llbc, '--', *charon_rustc, *features(image_features), '--out-dir',
+                f'_out/fw/{name}/charon', 'src/fw/lib.rs']
+        ctx.rule(llbc, ['src/fw/lib.rs', '_out/fw/gen/sfpu.rs'], depfile=f'{llbc}.d',
+                 cmd=['/bin/sh', '-c', ' '.join(ctx.shlex.quote(a) for a in argv) +
+                      f" && {{ printf '{llbc}:'; printf ' %s' src/fw/*.rs _out/fw/gen/sfpu.rs; echo; }} > {llbc}.d"])
 
     # The host (src/host): main.rs, the program and its modules, which embeds the BRISC images; against the toolchain's
-    # prebuilt standard library, for x86-64-v3 (X86_64_V4=1: v4, AVX-512). A PROFILE=1 build takes --profile.
-    host_cpu = 'x86-64-v4' if ctx.env.get('X86_64_V4') == '1' else 'x86-64-v3'
+    # prebuilt standard library, for x86-64-v3 (X86_64_V4=1: v4, AVX-512), or on riscv64 for sifive-p870-d: all of
+    # RVA23U64 at VLEN 128 (rustc takes rva23u64 and V only as unstable features). A PROFILE=1 build takes --profile.
+    host_cpu = {'x86_64': 'x86-64-v4' if ctx.env.get('X86_64_V4') == '1' else 'x86-64-v3',
+                'riscv64': 'sifive-p870-d'}.get(ctx.host.arch)
     host_opts = ['--edition=2024', '-C', 'opt-level=3', '-C', 'panic=abort', '-C', 'codegen-units=1',
                  '-C', 'strip=debuginfo', '-C', 'embed-bitcode=no',
-                 *(['-C', f'target-cpu={host_cpu}'] if ctx.host.arch == 'x86_64' else []),
+                 *(['-C', f'target-cpu={host_cpu}'] if host_cpu else []),
                  *features(profile), '--crate-name', 'tt_lab']
     host_inputs = ['src/host/main.rs', *[f'_out/brisc_{name}.bin' for name in brisc_images]]
     # --gc-sections and -S (no debug sections) keep out what the prebuilt standard library brings and the program
@@ -109,14 +133,66 @@ def rules(ctx):
     test('sfpu-test', ['tools/sfpu.py', 'src/fw/kernels.sfpu', 'src/fw/isa.rs'], 'python3 tools/sfpu.py --self-test')
     test('router-test', ['tools/test_router_top4.py'], 'python3 tools/test_router_top4.py')
     test('ab-test', ['tools/ab.py'], 'python3 tools/ab.py --self-test')
-    # The firmware's cross-tile protocols, replayed from its source (tools/fwcheck; docs/tools.md), on every image's
-    # mapping; then the checker's own planted bugs and its regression cases.
-    fwcheck = [f'tools/fwcheck/{f}.py' for f in ('fwcheck', 'host_model', 'engine', 'rs_parse', 'rs_compile', 'rs_rt',
-                                                 'test_fwcheck', 'rs_run')] + ['tools/fwcheck/regress.rs']
-    host_rs = [f'src/host/{f}.rs' for f in ('main', 'platform', 'tt_backend')]  # host_model.HOST_PROTOCOL_FILES
-    test('fwcheck', [*fwcheck, *host_rs, *[f'_out/fw/{name}/libbrisc.a' for name in brisc_images]],
-         'python3 tools/fwcheck/fwcheck.py --src src/fw --gen _out/fw/gen --host src/host && '
-         'python3 tools/fwcheck/test_fwcheck.py src/fw _out/fw/gen src/host')
+    # The firmware's cross-tile protocols, replayed from its LLBC (tools/fwcheck; docs/tools.md), one step per image,
+    # and the checker's own planted bugs and regression cases in one step per shard.
+    fwcheck = ['tools/fwcheck/regress.rs'] + [f'tools/fwcheck/{f}.py' for f in (
+        'fwcheck', 'host_model', 'engine', 'llbc_compile', 'rs_compile', 'rs_rt', 'test_fwcheck', 'rs_run')]
+    # The host's side of the protocols for fwcheck: Charon on main.rs from the functions the host participant runs,
+    # platform.rs's functions as declarations only (the host's trusted layer). The depfile lists src/host's sources and
+    # the constants it shares with the firmware.
+    host_llbc = '_out/fw/host.llbc'
+    entries = ('configure_mesh', 'write_descriptors', 'write_token_config', 'start_firmware', 'stop_firmware', 'token',
+               'prefill', 'end_prefill', 'issue')  # host_model.HOST_ENTRIES
+
+    def host_charon(dest, out_dir):
+        return [*charon, *[a for e in entries for a in ('--start-from', f'crate::tt_backend::{e}')], '--opaque',
+                'crate::platform', '--dest-file', dest, '--', '--edition=2024', '-C', 'overflow-checks=on', '-C',
+                'debug-assertions=off', '-C', 'panic=abort', '--crate-type', 'bin', '--crate-name', 'tt_lab',
+                '--out-dir', out_dir, 'src/host/main.rs']
+    argv = host_charon(host_llbc, '_out/fw/host')
+    read = ['src/host/*.rs', 'src/host/*.inc', 'src/fw/constants.rs']
+    ctx.rule(host_llbc, host_inputs, depfile=f'{host_llbc}.d',
+             cmd=['/bin/sh', '-c', ' '.join(ctx.shlex.quote(a) for a in argv) +
+                  f" && {{ printf '{host_llbc}:'; printf ' %s' {' '.join(read)}; echo; }} > {host_llbc}.d"])
+    # fwcheck's regression cases (regress.rs), each a crate of its own at its own lines (rs_run.py writes them out), its
+    # overflow checks as its header says; fuzz programs, so no lint stops one.
+    regress = '_out/fw/regress.stamp'
+    case_args = ['--edition=2024', '--target', 'riscv32imac-unknown-none-elf', '-C', 'debug-assertions=off', '-C',
+                 'panic=abort', '-Z', 'crate-attr=no_std', '--cap-lints', 'allow', '--crate-type', 'lib', '--out-dir',
+                 '_out/fw/regress/charon']
+    case = (' '.join(ctx.shlex.quote(a) for a in charon) + ' --dest-file _out/fw/regress/$n.llbc -- ' +
+            ' '.join(ctx.shlex.quote(a) for a in case_args))
+    ctx.rule(regress, ['tools/fwcheck/regress.rs', 'tools/fwcheck/rs_run.py'],
+             cmd=['/bin/sh', '-c', 'rm -rf _out/fw/regress && '
+                  'python3 tools/fwcheck/rs_run.py tools/fwcheck/regress.rs _out/fw/regress && '
+                  'for f in _out/fw/regress/L*.rs; do n=$(basename $f .rs); oc=off; '
+                  f"grep -qx '// overflow-checks: on' $f && oc=on; {case} -C overflow-checks=$oc --crate-name $n $f || "
+                  f'exit 1; done && touch {regress}'])
+    # The crates as each of test_fwcheck's @charon tests edits them (--write-mutants), through Charon one at a time:
+    # the firmware as its image (mutants/IMAGE/<test>), the host as host.llbc is (mutants/host/<test>, with the images
+    # it embeds). The output goes in _out/fw/mutants.log, printed only when it fails; the depfile lists src/fw's and
+    # src/host's sources and the generated module.
+    mutants = '_out/fw/mutants.stamp'
+    build = {name: [*charon, '--dest-file', 'brisc.llbc', '--', *charon_rustc, *features(image_features), '--out-dir',
+                    'charon', 'src/fw/lib.rs'] for name, image_features in brisc_images.items()}
+    build['host'] = host_charon('host.llbc', 'charon')
+    mutant = 'case $0 in ' + ' '.join(
+        f"*/{k}/*) {'mkdir $0/_out && cp _out/brisc_*.bin $0/_out && ' if k == 'host' else ''}cd $0 && "
+        f"{' '.join(ctx.shlex.quote(a) for a in v)};;" for k, v in build.items()) + ' esac'
+    ctx.rule(mutants, [*fwcheck, 'src/fw/lib.rs', '_out/fw/gen/sfpu.rs', *host_inputs], depfile=f'{mutants}.d',
+             cmd=['/bin/sh', '-c', '(rm -rf _out/fw/mutants && python3 tools/fwcheck/test_fwcheck.py src/fw _out/fw/gen '
+                  'src/host _out/fw --write-mutants _out/fw/mutants && find _out/fw/mutants -mindepth 2 -maxdepth 2 '
+                  f'-type d | xargs -n 1 sh -c {ctx.shlex.quote(mutant)}) > _out/fw/mutants.log 2>&1 && '
+                  f"touch {mutants} && {{ printf '{mutants}:'; printf ' %s' {' '.join(read)} src/fw/*.rs "
+                  f'_out/fw/gen/sfpu.rs; echo; }} > {mutants}.d || {{ cat _out/fw/mutants.log; exit 1; }}'])
+    fw_inputs = [*fwcheck, host_llbc, *[f'_out/fw/{name}/{f}' for name in brisc_images
+                                        for f in ('libbrisc.a', 'brisc.llbc')]]
+    for name in brisc_images:
+        test(f'fwcheck-{name}', fw_inputs, f'python3 tools/fwcheck/fwcheck.py --llbc _out/fw --image {name}')
+    shards = 5
+    for k in range(shards):
+        test(f'fwcheck-test{k}', [*fw_inputs, '_out/fw/20b_1chip_profile/brisc.llbc', regress, mutants],
+             f'python3 tools/fwcheck/test_fwcheck.py src/fw _out/fw/gen src/host _out/fw --shard={k}/{shards}')
     # The Rust's formatting: the toolchain's rustfmt with rustfmt.toml, from the crate roots (rustfmt follows their
     # modules; the generated sfpu.rs is #[rustfmt::skip]), and fwcheck's regression cases, a file no crate includes.
     # The depfile lists the files it read.

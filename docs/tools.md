@@ -155,18 +155,18 @@ Engine hazards and configuration beyond that are the caller's.
 
 fwcheck checks the protocols between tiles, chips and the host: the command handshake, barriers and
 gathers, the exchange between chips, the strip chains, the helper tiles' tasks, and the KV cache and
-prefill staging in DRAM. It reads them from the Rust source itself rather than from a hand-written
-model, so a change to a protocol is checked as written.
+prefill staging in DRAM. It reads them from the firmware's code itself (as rustc compiles it, below)
+rather than from a hand-written model, so a change to a protocol is checked as written.
 
-**How it works.** fwcheck parses the firmware (`src/fw`) and compiles every function `brisc_main`
-reaches into Python. It then runs every tile of an image's mapping, plus the host, on a model of
-the hardware the firmware drives: L1 words, the NoC's command buffers and counters, the PCIe windows
-between chips, DRAM, and BRISC's store buffer and L0 data cache. The host's side (the words it
-writes before the firmware starts, the commands, the handshake) comes from source too
-(`src/host/tt_backend.rs`), with each scenario's placement and DRAM plan. The scenarios cover
-prefill and decode commands on each image, with the firmware's helper count (`TT_HELPERS`, a
-build-time constant), and one starts the strip chain's counts just short of 2^32 so anything that
-wraps wrong fails.
+**How it works.** fwcheck compiles every function `brisc_main` reaches into Python, from the
+firmware's LLBC (rustc's MIR of `src/fw`, below). It then runs every tile of an image's mapping,
+plus the host, on a model of the hardware the firmware drives: L1 words, the NoC's command buffers
+and counters, the PCIe windows between chips, DRAM, and BRISC's store buffer and L0 data cache. The
+host's side (the words it writes before the firmware starts, the commands, the handshake) comes
+from the host's code too (`src/host/tt_backend.rs`, its LLBC), with each scenario's placement and
+DRAM plan. The scenarios cover prefill and decode commands on each image, with the firmware's
+helper count (`TT_HELPERS`, a build-time constant), and one starts the strip chain's counts just
+short of 2^32 so anything that wraps wrong fails.
 
 One replay covers every interleaving, not just the one a test run happens to see. That's the Kahn
 process network argument: tiles block only on counters that only grow, and no branch depends on
@@ -189,22 +189,54 @@ and the engine tracks the order between accesses with vector clocks.
   refused.
 - **Stale data:** NoC reads of bytes BRISC stored without draining them, and BRISC loads that hit
   an L0 cache line from before another agent's write.
-- **Layout:** accesses outside the image's L1 map (`layout.rs`'s `L1_MAP`, evaluated from the
-  source) and overlapping buffers within one phase.
+- **Layout:** accesses outside the image's L1 map (`layout.rs`'s `L1_MAP`, evaluated) and
+  overlapping buffers within one phase.
 - **Arithmetic:** what a debug build would panic on, though the firmware is built without overflow
-  checks: overflow of `+ - *`, unary `-`, `abs`, `pow`, `next_multiple_of` and integer sums,
-  oversized shifts, a `clamp` whose bounds cross, out-of-range buffer accesses. An intended wrap
+  checks: overflow of `+ - *`, unary `-`, `abs`, `pow` and `next_multiple_of`, oversized
+  shifts, a `clamp` whose bounds cross, out-of-range buffer accesses. An intended wrap
   says so (`wrapping_add` and the rest).
 - **Coverage:** a branch on data the replay doesn't model (values the Tensix computes) is an
   error, so nothing goes unreplayed. The router's choice is the one such value, supplied per
   scenario.
 
 **Running it.** `./make.py :test` runs it on every image, then its planted-bug tests and
-regression cases (`test_fwcheck.py`), with the report in `_out/fwcheck.log`. By hand:
+regression cases (`test_fwcheck.py`), each step's report in `_out/fwcheck-*.log`. By hand:
 
 ```sh
-python3 tools/fwcheck/fwcheck.py --src src/fw --gen _out/fw/gen --host src/host
+python3 tools/fwcheck/fwcheck.py --llbc _out/fw
 ```
+
+`--llbc` is each image's firmware as [Charon](https://github.com/AeneasVerif/charon) writes it:
+LLBC, rustc's MIR of every function, as JSON (`_out/fw/NAME/brisc.llbc`, which `:test` builds),
+and the host's side (`_out/fw/host.llbc`: the functions the replay's `tt_backend.rs` entry points
+reach, with `platform.rs`'s functions as declarations only). fwcheck checks that every function
+its trusted layer, its oracles and the host's entry points name is there, so a name a rename left
+behind fails instead of going unnoticed. Charon is a prebuilt release that runs on one nightly
+Rust, through rustup (it starts its driver with it, so rustup has to be there). All three go in
+`~/charon-nightly-2026.12.20` (`--env CHARON_PATH=DIR` overrides it), and nothing is written
+outside that directory. rustup checks each of the nightly's components against that day's manifest:
+
+```sh
+mkdir -p ~/charon-nightly-2026.12.20/charon
+cd ~/charon-nightly-2026.12.20
+curl -fLO https://github.com/AeneasVerif/charon/releases/download/nightly-2026.12.20/charon-linux-x86_64.tar.gz
+echo "0dd2f5e1731b96ab2ce339b35a47ac5894600f7ef7dcfeef7a3fd2c810e29fab  charon-linux-x86_64.tar.gz" | sha256sum -c
+tar -C charon -xzf charon-linux-x86_64.tar.gz
+
+curl -fLO https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  rustup-init" | sha256sum -c
+chmod +x rustup-init
+RUSTUP_HOME=~/charon-nightly-2026.12.20/rustup CARGO_HOME=~/charon-nightly-2026.12.20/cargo \
+    ./rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+RUSTUP_HOME=~/charon-nightly-2026.12.20/rustup CARGO_HOME=~/charon-nightly-2026.12.20/cargo \
+    ~/charon-nightly-2026.12.20/cargo/bin/rustup toolchain install nightly-2026-11-25 --profile minimal \
+    --component rustc-dev,llvm-tools --target riscv32imac-unknown-none-elf
+
+rm charon-linux-x86_64.tar.gz rustup-init
+```
+
+The nightly is the one Charon's release names in its `rust-toolchain` file. Only Charon runs on
+it: the build itself takes Rust 1.100.1 alone.
 
 `--image NAME` and `--only TEXT` narrow it to one image or the scenarios whose label contains
 TEXT.
@@ -216,15 +248,17 @@ region, the bytes and the two unordered accesses. The fix is usually a missing w
 drain at one of the two sites named. Code outside the subset fwcheck reads is refused at its
 file:line before anything runs.
 
-**Adding a check.** The checker has three parts. The Rust-subset front end (`rs_parse.py`,
-`rs_compile.py`, `rs_rt.py`, with `rs_run.py` and `regress.rs`) and the replay engine
-with its hardware model (`engine.py`) know nothing of this firmware. `host_model.py` is the
-firmware's part: the tiles and the host as `main.rs` sets them up, the trusted layer's functions as
-the checker's primitives, the scenarios and the router oracle. A new hazard goes in `engine.py`; a
-new scenario or primitive in `host_model.py`. Each comes with a planted-bug test in
-`test_fwcheck.py`: an in-memory edit of the source that reintroduces the bug, and the message the
-replay must fail with. A front-end bug found by fuzzing against rustc becomes a minimized case in
-`regress.rs`, with rustc's answer in its header.
+**Adding a check.** The checker has three parts. The front end (`llbc_compile.py`, over
+`rs_compile.py`'s runtime and `rs_rt.py`; `rs_run.py` runs `regress.rs`'s cases through it) and
+the replay engine with its hardware model (`engine.py`) know nothing of this firmware.
+`host_model.py` is the firmware's part: the tiles and the host as `main.rs` sets them up, the
+trusted layer's functions as the checker's primitives, the scenarios and the router oracle. A new
+hazard goes in `engine.py`; a new scenario or primitive in `host_model.py`. Each comes with a
+planted-bug test in `test_fwcheck.py` (`@charon`): an edit of the source that reintroduces the
+bug, which `:test` has Charon build (`_out/fw/mutants/`) for the replay to run from, and the
+message the replay must fail with. A front-end bug found by fuzzing against rustc becomes
+a minimized case in `regress.rs`, with rustc's answer in its header; `:test` has Charon write
+each case's LLBC (`_out/fw/regress/`), and the case runs from there.
 
 Prior art: like Miri, Rust's MIR interpreter, it runs the program's own code rather than a model of
 it. That makes it a lighter alternative to model checking a separate model of the protocol with
@@ -233,28 +267,38 @@ mapping by mapping to proving them for all mappings.
 
 ### The subset it reads
 
-Anything else is refused at its file:line.
+fwcheck reads the firmware and the host from their LLBC alone and refuses, at its file:line, what
+the replay can't follow: traits and trait impls outside the trusted layer (a `#[derive(..)]` isn't
+one), `?`, `dyn` types, function pointers, and a call of a trait's method on a type parameter (an
+`impl Trait` parameter's or a bounded generic's). So only the trusted layer's types are
+instructions `push` takes. What MIR states exactly is taken as rustc compiled it: a macro as rustc
+expands it (`macro_rules` and `matches!` too), `#[cfg]` as rustc evaluates it, a qualified path as
+rustc resolves it, a label (a jump within the function, as MIR writes every loop), `let`-`else`,
+`@` patterns, tuple variants and where clauses. rustc refuses `unsafe` except where
+`#[allow(unsafe_code)]` stands, as on `lib.rs`'s `brisc_main` and `hw_init`; there the LLBC
+refuses every unsafe operation in a function the replay runs: reads through raw pointers, a
+`static mut`, a pointer made from an integer, union fields, inline assembly other than a Tensix
+word, and core calls it doesn't know. `global_asm!` and `#[unsafe(no_mangle)]`, by which boot code
+reaches the crate's functions, are `unsafe_code` to rustc too, so they stand only where an
+`#[allow(unsafe_code)]` does (`lib.rs`'s boot code, `layout.rs`'s linker symbols): the replay
+doesn't run that code, and it rests on review there.
 
 - The trusted layer, `hw.rs` and `tensix.rs`, with `isa.rs` and the generated `sfpu` module, are
   primitives, not compiled. A `tensix.rs` function is Tensix instructions and config words to the
-  replay unless it touches BRISC's memory, waits or calls outside `tensix.rs`; then it needs its
-  own primitive (`PRIMITIVE_FNS` in `rs_compile.py`). The host's trusted layer is `platform.rs`'s
-  primitives, read as their signatures alone (stores and loads through a tile's window, the
-  fences), and `tt_backend.rs`'s wait for a command's end.
-- Items: `fn` and `const fn` (const generics, unbounded type parameters, `impl FnMut(..)` closure
-  parameters); `const`; `static` only as `AtomicU32`/`AtomicBool` or constant tables; structs with
-  named fields or a tuple newtype; enums without fields or with named ones; inherent `impl`
-  blocks; `type`; `use`; `mod`. No traits or `macro_rules` outside the trusted layer.
-- Statements: `let` with identifier, tuple, slice and struct patterns; `if`, `if let`, `match`
-  (with guards), `while`, `loop` with `break value`, and `for` over ranges, arrays and slices with
-  the common iterator adapters; `return`, `continue`. No labels, `?`, `let`-`else` or `@`
-  patterns.
+  replay unless it touches BRISC's memory, waits or calls outside `tensix.rs` and `isa.rs`'s
+  encoders; then it needs its own primitive (the trusted layer's table in `host_model.py`). The
+  host's trusted layer is `platform.rs`'s primitives, read as their signatures alone (stores and
+  loads through a tile's window, the fences), and `tt_backend.rs`'s wait for a command's end.
+- Items: `fn` and `const fn` (const generics, type parameters, `impl FnMut(..)` closure
+  parameters); `const`; `static` only as `AtomicU32`/`AtomicBool` or constant tables; structs;
+  enums; inherent `impl` blocks. No traits or trait impls outside the trusted layer.
+- Statements: any pattern and control flow MIR states, with `for` over ranges, arrays and slices,
+  through `zip`, `enumerate`, `skip`, `take`, `rev` and `step_by`. No `?`.
 - Expressions: integer, float and bool arithmetic with Rust's rules per type; `as` casts;
   `record as *const T as usize` for an L1 record's address (the only pointer form); closures; the
-  integer, `Option`, slice and atomic methods the firmware uses. No `unsafe` or `asm!`, and no
-  macros but `cfg!`, `assert!` in const context, `offset_of!`, the Tensix-word macros and
-  `unroll8!`. A Tensix word `push`ed outside the trusted layer is an instruction's struct literal,
-  so the replay reads its fields.
+  integer, `Option`, slice and atomic methods the firmware uses (a core call it doesn't know is
+  refused). A Tensix word `push`ed outside the trusted layer is an instruction's struct, so the
+  replay reads its fields.
 - L1 records: a `#[repr(C)]` struct of `Vol` words placed with `hw::at`; its fields are addresses
   by C layout, `.get()`/`.set()` loads and stores.
 - Waits: `while COND {}` or `while COND { fence(); }`, reading only L1 words and NoC registers.

@@ -6,12 +6,13 @@ spawned): the mesh of tiles and the host as main.rs sets them up and drives them
 the crate's loading, the scenarios and the router oracle. The front end and the engine beside it know nothing of this
 firmware; fwcheck.py is the command line.
 
-The crate is parsed (rs_parse.py) and compiled (rs_compile.py) as written, every function brisc_main reaches; a
-construct outside the subset (docs/tools.md) is refused at its file:line, so the replay covers all the code it
-runs. The replay runs every tile of a mapping (the shards and their helpers) and the host on a model of the hardware
-the firmware drives: L1 words with their values, the NoC's command buffers, transaction IDs and completion
-counters (as the registers the firmware writes and polls), PCIe windows between chips, DRAM regions, BRISC's store
-buffer and L0 data cache. Each tile runs the compiled firmware; nothing about the protocols is modeled by hand.
+Every function brisc_main reaches is compiled from the crate's LLBC (llbc_compile.py: rustc's MIR, as Charon writes
+it), the host's from its own; one the checker can't follow is refused at its file:line, so the replay covers all the
+code it runs. The replay runs every tile of a mapping (the shards and their
+helpers) and the host on a model of the hardware the firmware drives: L1 words with their values, the NoC's command
+buffers, transaction IDs and completion counters (as the registers the firmware writes and polls), PCIe windows
+between chips, DRAM regions, BRISC's store buffer and L0 data cache. Each tile runs the compiled firmware; nothing
+about the protocols is modeled by hand.
 
 The replay engine (vector clocks, the race and freshness checks, one replay deciding every interleaving) works on the
 words the firmware actually waits on. It checks:
@@ -24,25 +25,25 @@ words the firmware actually waits on. It checks:
 - every NoC read into a tile's L1 is waited before the tile waits for its next command or task;
 - a NoC transfer never reads bytes BRISC stored without draining them first (fence_l1, or a read back);
 - a BRISC load never hits a line its L0 data cache held from before another agent wrote it (a fence() in between);
-- every NoC and L1 access lies in the image's L1 map (layout.rs's L1_MAP, evaluated from the source);
+- every NoC and L1 access lies in the image's L1 map (layout.rs's L1_MAP, evaluated);
 - branches never depend on data the replay doesn't model (values the Tensix computes); the router's choice is the one
   such value, supplied per scenario (DATA_ORACLES).
 """
 
 
 import argparse
+import gc
 import os
-import re
 import sys
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine  # noqa: E402
-import rs_parse  # noqa: E402
+import llbc_compile  # noqa: E402
 import rs_compile  # noqa: E402
 import rs_rt  # noqa: E402
 from engine import M32, CheckError, Engine, Tile  # noqa: E402
-from rs_compile import UNK, LRef, Refusal, Unk  # noqa: E402
+from rs_compile import UNK, Refusal, Unk  # noqa: E402
 
 # The packer as the trusted layer drives it: each function the replay models (the engine's Tile: pack_format, pacr
 # and what calls it). pack_config and setup_f32_sfpu set the output format; pack_row_groups and TileJob's packs write
@@ -97,9 +98,9 @@ def tensix_word(name, w):
 # is to the replay, the encoder and SFPU modules, the Tensix-word macros, and what a Tensix function may call (Tensix
 # words and config, and the drop bomb).
 rs_compile.trusted_layer(
-    files={'hw.rs', 'tensix.rs'},
+    crate='brisc', files={'hw.rs', 'tensix.rs'},
     fns={
-        'crate::hw::rd32': 'rd32', 'crate::hw::wr32': 'wr32', 'crate::hw::rd16': 'rd16', 'crate::hw::wr16': 'wr16',
+        'crate::hw::rd32': 'rd32', 'crate::hw::wr32': 'wr32', 'crate::hw::rd16': 'rd16',
         'crate::hw::rdf': 'rdf', 'crate::hw::wrf': 'wrf', 'crate::hw::fence': 'fence',
         'crate::hw::fence_l1': 'fence_l1',
         'crate::hw::push': 'tensix', 'crate::hw::cfg': 'cfg', 'crate::hw::wall_clock': 'wall_clock',
@@ -124,14 +125,13 @@ rs_compile.trusted_layer(
         'crate::tensix::Matvec::weights': 'matvec_weights', 'crate::tensix::TokenGroups::end': 'tensix_wait',
         'crate::tensix::Matvec::begin': 'matvec_begin', 'crate::tensix::Matvec::block': 'matvec_block',
         'crate::tensix::Matvec::token_groups': 'token_groups', 'crate::tensix::TokenGroups::block': 'groups_block',
-        'crate::hw::rd32_at': 'rd32_at', 'crate::hw::wr32_at': 'wr32_at', 'crate::hw::rd16_at': 'rd16_at',
+        'crate::hw::rd32_at': 'rd32_at', 'crate::hw::wr32_at': 'wr32_at',
         'crate::hw::Rows::new': 'rows_new', 'crate::hw::Rows::push': 'rows_push', 'crate::hw::Rows::fill': 'rows_fill',
         **PACK_SETTERS,
         **{f'crate::hw::{name}': 'float' for name in ('fma', 'fnmsub', 'to_i32_rtne', 'bf16_to_f32', 'exp_approx',
                                                       'recip_approx', 'rsqrt_approx')},
     },
     modules={'crate::isa': 'encoder', 'crate::sfpu': 'tensix_body'},
-    macros={'tti': 'tensix', 'set_addr_mod': 'tensix', 'set_pack_addr_mod': 'tensix', 'unroll8': 'unroll8'},
     tensix_calls={'push', 'cfg', 'forget', 'unwaited_tensix_work'},
     raw_l1={'Unpacr': {'field': 'unpacker', 'A': 'unpack0', 'B': 'unpack1', '0': 'unpack0', '1': 'unpack1'}},
     raw_l1_refused={'UnpacrFields', 'PacrFields', 'Replay'}, raw_stall='StallWait',
@@ -147,11 +147,9 @@ HOST_PRIMITIVES = {'l1_store': 'host_store', 'l1_load': 'host_load', 'l1_store_b
                    'reg_store': 'host_store_reg', 'reg_load': 'host_load_reg', 'fence_after_store': 'host_fence',
                    'fence_before_load': 'host_fence', 'fence_after_load': 'nop', 'now_ns': 'host_now',
                    'start_idle': 'nop', 'stop_idle': 'nop', 'silicon': 'host_silicon'}
-rs_compile.trusted_layer(
-    files={'platform.rs'},
-    fns={**{f'crate::platform::{name}': kind for name, kind in HOST_PRIMITIVES.items()},
-         'crate::tt_backend::wait_done': 'host_wait_done'},
-    modules={}, macros={}, tensix_calls=set())
+HOST_FNS = {**{f'crate::platform::{name}': kind for name, kind in HOST_PRIMITIVES.items()},
+            'crate::tt_backend::wait_done': 'host_wait_done'}
+rs_compile.trusted_layer(crate='tt_lab', files={'platform.rs'}, fns=HOST_FNS, modules={}, tensix_calls=set())
 
 # The host model's layout, as the host sets it up (platform.rs's place: the mesh's rows, worker and
 # helper columns), and where it puts what the firmware reads from DRAM and host memory: a scenario's choices, not
@@ -179,48 +177,36 @@ WINDOW_BYTES = 2 << 20
 def pack_init_facts(fw):
     """From Tensix::init (lib.rs's hw_init runs it once, and no job changes them): every pack's row of datums
     (the packer's X bounds, x_end - x_start + 1), PACK_ROW_DATUMS, and the destination Y step of each pack AddrMod,
-    PACK_YDST_INCR."""
-    init = fw.crate.fns['crate::tensix::Tensix::init']
+    PACK_YDST_INCR: each tti! site's constant."""
     found = {'datums': [], 'incr': {}}
 
-    def field(words, name):
-        i = words.index(name) if name in words else -1
-        return int(words[i + 2].replace('_', ''), 0) if i >= 0 and words[i + 1] == ':' else 0
-
-    def visit(n):
-        if isinstance(n, rs_parse.Node):
-            if n.kind == 'macro':
-                words = [t[1] for t in n.tokens[1:-1]]
-                if n.segs[-1] == 'set_pack_addr_mod':
-                    found['incr'][int(words[0])] = field(words, 'ydst_incr')
-                elif words[:1] == ['SetAdcXx'] and 'ADC_PACK' in words:
-                    found['datums'].append(field(words, 'x_end') - field(words, 'x_start') + 1)
-            for v in n.f.values():
-                visit(v)
-        elif isinstance(n, (list, tuple)):
-            for x in n:
-                visit(x)
-
-    visit(init.node.body)
+    lb = fw.c.llbc
+    setc16 = 'crate::isa::PackAddrMod::setc16'
+    for gid in lb.tti_sites('crate::tensix::Tensix::init'):
+        name, fields = lb.instruction(gid) or (None, {})
+        if setc16 in lb.calls(gid):  # set_pack_addr_mod!(index, m): PackAddrMod::setc16(m, index)
+            m, index = lb.value(fw.c, gid, tti=True, args_of=setc16)
+            found['incr'][index] = m.ydst_incr
+        elif name == 'SetAdcXx' and any('ADC_PACK' in names for names in fields.values()):
+            x = lb.value(fw.c, gid, tti=True)
+            found['datums'].append(x.x_end - x.x_start + 1)
     if len(found['datums']) != 1 or not found['incr']:
         raise CheckError('Tensix::init: the packer\'s X bounds (one SetAdcXx) and AddrMods not found')
     return dict(PACK_ROW_DATUMS=found['datums'][0], PACK_YDST_INCR={k: v for k, v in found['incr'].items() if v})
 
 
 def load_facts(fw):
-    """The hardware and protocol facts the replay uses, read from the firmware's own source (hw.rs, mesh.rs,
-    constants.rs, mesh.rs) as module names, so a change there is followed rather than shadowed by a copy here: the
-    control block and layer descriptors, the PCIe exchange block, L1's size, the register bases, the NoC's registers
-    and command values, the PCIe tile."""
-    def const(path):
-        return fw.c.const_value(fw.crate.resolve(fw.crate.root, path.split('::')))
+    """The hardware and protocol facts the replay uses, read from the firmware's LLBC (hw.rs, mesh.rs, tensix.rs,
+    isa.rs, constants.rs) by their names, so a change there is followed rather than shadowed by a copy
+    here: the control block and layer descriptors, the PCIe exchange block, L1's size, the register bases, the NoC's
+    registers and command values, the PCIe tile."""
+    const, lb = fw.const, fw.c.llbc
 
     def base(name):  # tensix::Base's discriminant: the L1 base register's config word
-        item = fw.crate.resolve(fw.crate.root, ['tensix', 'Base'], ns='type')
-        return next(fw.c.const_int(value, item.node) for vname, _, value, _ in item.node.variants if vname == name)
+        return lb.discriminant('crate::tensix::Base', name)
 
     K = fw.K
-    exchange = fw.crate.resolve(fw.crate.root, ['mesh', 'PcieExchange'])
+    exchange_bytes = lb.size('crate::mesh::PcieExchange')
     noc = {name: const('mesh::noc::' + name) for name in (
         'TARG_ADDR_LO', 'TARG_ADDR_MID', 'TARG_ADDR_HI', 'RET_ADDR_LO', 'RET_ADDR_MID', 'RET_ADDR_HI', 'PACKET_TAG',
         'CTRL', 'AT_LEN_BE', 'AT_DATA', 'CMD_CTRL', 'CMD_BUF_AVAIL', 'COUNTER_CLEAR', 'ID_LOGICAL', 'COUNTER_BASE',
@@ -229,7 +215,7 @@ def load_facts(fw):
     facts = dict(
         CONTROL=(K['TT_L1_SENTINEL_ADDR'],
                  K['TT_LAYER_DESC_L1_ADDR'] + K['TT_GPT_OSS_MAX_LAYERS'] * K['TT_LAYER_DESC_BYTES']),
-        ZEROED=(K['TT_PCIE_EXCHANGE_ADDR'], K['TT_PCIE_EXCHANGE_ADDR'] + fw.c.layout(exchange, exchange.node)[1]),
+        ZEROED=(K['TT_PCIE_EXCHANGE_ADDR'], K['TT_PCIE_EXCHANGE_ADDR'] + exchange_bytes),
         L1_BYTES=K['TT_L1_BYTES'],
         NOC0_BASE=const('hw::NOC0_BASE'), NOC_INSTANCE_OFFSET=const('hw::NOC_INSTANCE_OFFSET'),
         TENSIX_CFG_BASE=const('hw::TENSIX_CFG_BASE'), TENSIX_REGFILE_BASE=const('hw::TENSIX_REGFILE_BASE'),
@@ -265,7 +251,7 @@ def load_facts(fw):
     globals().update(facts)
 
 
-IMAGES = {'20b_1chip': ((), 8, 32), '20b_4chips': (('shards32',), 32, 32), '120b_4chips': (('shards32', 'experts128'), 32, 128)}
+IMAGES = {'20b_1chip': (8, 32), '20b_4chips': (32, 32), '120b_4chips': (32, 128)}  # shards, experts
 
 
 
@@ -275,7 +261,7 @@ IMAGES = {'20b_1chip': ((), 8, 32), '20b_4chips': (('shards32',), 32, 32), '120b
 
 class Mesh:
     def __init__(self, fw, image, commands, layers=2, routing='spread', context=1024, helper_runs=1):
-        features, shards, experts = IMAGES[image]
+        shards, experts = IMAGES[image]
         self.fw = fw
         self.K = fw.K
         self.shards, self.peers, self.experts = shards, min(shards, 8), experts
@@ -530,65 +516,33 @@ class Host:
                 yield ('hread', ('host', 'logits'), 0, K['TT_GPT_OSS_VOCAB'] * 4, 'host')
 
 
-# The host crate's root and the files that hold its side of the protocol (the device protocol, the constants it shares
-# with the firmware, and the trusted layer under it). The crate is read as those modules alone: the root's
-# declarations of them (HOST_ROOT's other items unread), so the rest of the program (the parsers, the tokenizer,
-# Harmony, the proxy's MVMUL) is outside the replay; of platform.rs, which the subset can't read, only its primitives'
-# signatures (HOST_PRIMITIVES).
-HOST_ROOT = 'main.rs'
-HOST_PROTOCOL_FILES = {'tt_backend.rs', 'constants.rs', 'platform.rs'}
-HOST_MOD = re.compile(r'(?:#\[path = "([^"]*)"\]\s*)?(?:pub )?mod (\w+);')
-
-
-def primitive_signatures(text):
-    """platform.rs's primitives (HOST_PRIMITIVES) as items with empty bodies: their one-line signatures, as written."""
-    items = []
-    for name in HOST_PRIMITIVES:
-        m = re.search(rf'^pub fn {name}\(.*\) (?:-> \S+ )?\{{$', text, re.M)
-        if m is None:
-            raise CheckError(f'platform.rs: no primitive {name} (a one-line `pub fn {name}(..) {{`)')
-        items.append(m[0] + '}')
-    return '\n'.join(items)
-
-
-def protocol_root(text):
-    """The crate root's `mod` declarations of the protocol's files (HOST_PROTOCOL_FILES)."""
-    return '\n'.join(m[0] for m in HOST_MOD.finditer(text)
-                     if (m[1] or m[2] + '.rs').rsplit('/', 1)[-1] in HOST_PROTOCOL_FILES)
+# The host functions the host participant runs (rules.py's host LLBC starts from them).
+HOST_ENTRIES = tuple(f'tt_backend::{name}' for name in (
+    'configure_mesh', 'write_descriptors', 'write_token_config', 'start_firmware', 'stop_firmware', 'token', 'prefill',
+    'end_prefill', 'issue'))
 
 
 class HostCode:
-    """The host's side of the protocol (src/host), parsed and compiled as written, as the firmware is; the host
-    participant runs its functions."""
+    """The host's side of the protocol (src/host), compiled from its LLBC as the firmware is; the host participant runs
+    its functions. `llbc`: as Firmware's, for the host's crate."""
 
-    def __init__(self, src, sites, read):
-        root = src + '/' + HOST_ROOT
-
-        def protocol_read(path):
-            if path == root:
-                return protocol_root(read(path))
-            if path.rsplit('/', 1)[-1] == 'platform.rs':
-                return primitive_signatures(read(path))
-            return read(path) if path.rsplit('/', 1)[-1] in HOST_PROTOCOL_FILES else ''
-        self.crate = rs_compile.Crate(src, None, (), protocol_read, root_file=HOST_ROOT)
-        self.c = rs_compile.Compiler(self.crate, sites, overflow_checks=True)
+    def __init__(self, sites, llbc):
+        llbc.check_items()
+        self.c = rs_compile.Compiler(sites, llbc, overflow_checks=True)
         self.c.env.update(rs_rt.names())
-        self.c.env.update({'UNK': UNK, 'NONE': rs_compile.NONE, 'Opt': rs_compile.Opt, 'LRef': LRef,
-                           'PlaceRef': rs_compile.PlaceRef, 'EnumVal': rs_compile.EnumVal, 'cp': rs_compile.cp,
-                           'Slice': rs_compile.Slice})
-        self.fns = {}
-        for name in ('configure_mesh', 'write_descriptors', 'write_token_config', 'start_firmware', 'stop_firmware',
-                     'token', 'prefill', 'end_prefill', 'issue'):
-            name = 'tt_backend::' + name
-            self.fns[name] = self.c.fn_name(self.crate.resolve(self.crate.root, name.split('::')))
+        self.fns = {name: self.c.fn_name(self.item(name)) for name in HOST_ENTRIES}
         self.c.compile_all()
+
+    def item(self, path):
+        """The crate's function or type crate::path, an rs_compile Item."""
+        return self.c.llbc.item(self.c, 'crate::' + path)
 
     def call(self, name, port, *args):
         return self.c.env[self.fns[name].name](port, *args)
 
     def struct(self, name, **fields):
         """A value of one of the crate's structs, every field given."""
-        item = self.crate.resolve(self.crate.root, name.split('::'), ns='type')
+        item = self.item(name)
         o = object.__new__(self.c.env[self.c.struct_class(item)])
         for f in item.node.fields:
             setattr(o, f[0], fields.pop(f[0]))
@@ -629,38 +583,36 @@ DATA_ORACLES = {
 }
 
 
-def read_file(path):
-    with open(path) as f:
-        return f.read()
+def missing_names(llbc, host_llbc):
+    """The trusted-layer and oracle functions that the firmware's LLBC (llbc_compile.Llbc) or the host's doesn't have,
+    and the host's entry points: a name a rename or removal left behind is never called, so nothing else notices it."""
+    have, host = set(llbc.path.values()), set(host_llbc.path.values())
+    return [fq for fq in [*rs_compile.PRIMITIVE_FNS['brisc'], *DATA_ORACLES] if fq not in have] + \
+        [fq for fq in [*HOST_FNS, *(f'crate::{name}' for name in HOST_ENTRIES)] if fq not in host]
 
 
 class Firmware:
-    def __init__(self, src, gen, host, image, read=None, mutate=None, extra_features=()):
-        """`host`: the host's crate (src/host); `extra_features`: cargo features beyond the image's (the
-        self-test's profile build)."""
-        features, self.shards, self.experts = IMAGES[image]
-        features += tuple(extra_features)
-        read = read or read_file
-        if mutate is not None:
-            base_read = read
-            read = lambda path: mutate(path, base_read(path))
+    def __init__(self, image, llbc, host_llbc):
+        """`llbc`, `host_llbc`: llbc_compile.Llbc of the firmware's crate, built as `image`, and the host's, whose
+        functions are compiled from there."""
+        self.shards, self.experts = IMAGES[image]
         self.sites = []
-        self.crate = rs_compile.Crate(src, gen, features, read)
-        self.c = rs_compile.Compiler(self.crate, self.sites, overflow_checks=True)
+        llbc.check_items()
+        self.c = rs_compile.Compiler(self.sites, llbc, overflow_checks=True)
         self.c.env.update(rs_rt.names())
-        self.c.env.update({'UNK': UNK, 'NONE': rs_compile.NONE, 'Opt': rs_compile.Opt, 'LRef': LRef,
-                           'PlaceRef': rs_compile.PlaceRef, 'EnumVal': rs_compile.EnumVal, 'cp': rs_compile.cp,
-                           'Slice': rs_compile.Slice})
-        consts = self.crate.root.types['constants']
-        self.K = {name: self.c.const_value(item) for name, item in consts.items.items()
-                  if isinstance(item, rs_compile.Item) and item.kind == 'const'}
+        self.K = llbc.consts(self.c, 'crate::constants')
         load_facts(self)
         self.install_oracles()
-        main = self.crate.resolve(self.crate.root, ['entry', 'brisc_main'])
-        self.main = self.c.fn_name(main)
+        self.main = self.c.fn_name(self.item('entry::brisc_main'))
         self.c.compile_all()
         self.l1_map, self.regions, self.buffers = self.layout()
-        self.host = HostCode(host, self.sites, read)
+        self.host = HostCode(self.sites, host_llbc)
+
+    item = HostCode.item
+
+    def const(self, path):
+        """Constant crate::path's value."""
+        return self.c.llbc.const(self.c, 'crate::' + path)
 
     def rust_where(self, tb):
         """The Rust statement a Python traceback ended in (the compiler marks each statement)."""
@@ -678,8 +630,8 @@ class Firmware:
 
     def install_oracles(self):
         for fq, kind in DATA_ORACLES.items():
-            item = self.crate.fns[fq]
-            fn = rs_compile.Fn(item, 'oracle_' + kind, True, None, None)
+            item = self.c.llbc.item(self.c, fq)
+            fn = rs_compile.Fn(item, 'oracle_' + kind, True)
             self.c.fns[item] = fn
             self.c.env['oracle_' + kind] = self.oracle_route
 
@@ -701,8 +653,7 @@ class Firmware:
     def layout(self):
         """layout.rs's L1_MAP evaluated: every stage's buffers, merged; the region names for messages; and every
         buffer, unmerged (a raw unpack's footprint)."""
-        item = self.crate.resolve(self.crate.root, ['layout', 'L1_MAP'])
-        stages = self.c.const_value(item)
+        stages = self.const('layout::L1_MAP')
         ranges = []
         for regions in stages:
             for r in regions.r[:regions.n]:
@@ -737,8 +688,8 @@ class Firmware:
             for p in range(mesh.host):
                 for name in ('TT_L1_CHAIN_ARRIVED_ADDR', 'TT_L1_CHAIN_CONSUMED_ADDR'):
                     mesh.set(p, self.K[name], start)
-            for item, index in self.c.statics.items():
-                if item.fq.split('::')[-2:] in (['groups', 'UP'], ['groups', 'DOWN']):
+            for fq, index in self.c.statics.items():
+                if fq.split('::')[-2:] in (['groups', 'UP'], ['groups', 'DOWN']):
                     statics[index] = start
         engine = Engine(mesh)
         mesh.engine = engine
@@ -784,19 +735,26 @@ def report(label, result):
 
 
 def main():
+    gc.set_threshold(50000)  # a replay makes objects by the million and keeps few
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--src', required=True)
-    parser.add_argument('--gen', required=True)
-    parser.add_argument('--host', required=True)
+    parser.add_argument('--llbc', required=True)
     parser.add_argument('--image', action='append')
     parser.add_argument('--only')
     args = parser.parse_args()
     images = args.image or list(IMAGES)
     failed = False
+    host_items = llbc_compile.load(os.path.join(args.llbc, 'host.llbc'))
     for image in images:
+        llbc = llbc_compile.Llbc(llbc_compile.load(os.path.join(args.llbc, image, 'brisc.llbc')))
+        host_llbc = llbc_compile.Llbc(host_items)
+        missing = missing_names(llbc, host_llbc)
+        if missing:
+            print(f'{image}: the trusted layer, an oracle or a host entry point names functions the firmware or the '
+                  f'host doesn\'t have: {", ".join(missing)}')
+            return 1
         try:
-            fw = Firmware(args.src, args.gen, args.host, image)
-        except (Refusal, rs_parse.ParseError) as e:
+            fw = Firmware(image, llbc, host_llbc)
+        except Refusal as e:
             print(f'{image}: refused: {e}')
             return 1
         for label, img, commands, routing, wrap in scenarios([image]):

@@ -83,17 +83,24 @@ pub const TT_HELPER_RUNS_DEFAULT: u32 = 8;
 // with the helper words.
 pub const TT_L1_PREFILL_TASK_ADDR: u32 = 0x121D8;
 pub const TT_PREFILL_TASK_WORDS: u32 = 24;
-// Helper tiles a shard (eight shards with 11 each: 96 tiles a chip, on one chip and on four).
-pub const TT_HELPERS: u32 = 11;
-// TT_HELPERS words
+// Helper tiles a shard: 11 on one chip (eight shards: 96 tiles a chip), 10 on four (88 tiles a chip in 11 columns, so a
+// chip with one column more harvested by TTLAB_EXTRA_HARVEST still holds them). The host, which runs both, takes the
+// count from helpers(); the L1 words are sized for the most on every image.
+pub const TT_MAX_HELPERS: u32 = 11;
+pub const fn helpers(shards: u32) -> u32 {
+    if shards > TT_MAX_SHARDS { 10 } else { TT_MAX_HELPERS }
+}
+// The firmware image's count (on the host, which has no shards32 feature, it always reads 11).
+pub const TT_HELPERS: u32 = helpers(if cfg!(feature = "shards32") { TT_MAX_GLOBAL_SHARDS } else { TT_MAX_SHARDS });
+// TT_MAX_HELPERS words
 pub const TT_L1_PREFILL_PARTNER_DONE_ADDR: u32 = TT_L1_PREFILL_TASK_ADDR + TT_PREFILL_TASK_WORDS * 4;
-pub const TT_L1_HELPER_COORD_ADDR: u32 = TT_L1_PREFILL_PARTNER_DONE_ADDR + TT_HELPERS * 4; // TT_HELPERS words
+pub const TT_L1_HELPER_COORD_ADDR: u32 = TT_L1_PREFILL_PARTNER_DONE_ADDR + TT_MAX_HELPERS * 4; // TT_MAX_HELPERS words
 // A shard's group passes each weight strip of a pass all of its tiles compute along a chain (shard, helper 0, helper
 // 1, ...): on every tile its neighbours' coordinates (0: none), then counts of the chained strips so far, each written
 // by a neighbour: those that arrived here (by the tile before) and those the tile after has consumed, then (16 bytes
 // on, as a NoC write's source and destination must be aligned alike) the words this tile writes them from. The host
 // zeroes the counts.
-pub const TT_L1_CHAIN_UP_ADDR: u32 = TT_L1_HELPER_COORD_ADDR + TT_HELPERS * 4;
+pub const TT_L1_CHAIN_UP_ADDR: u32 = TT_L1_HELPER_COORD_ADDR + TT_MAX_HELPERS * 4;
 pub const TT_L1_CHAIN_DOWN_ADDR: u32 = TT_L1_CHAIN_UP_ADDR + 4;
 pub const TT_L1_CHAIN_ARRIVED_ADDR: u32 = TT_L1_CHAIN_DOWN_ADDR + 4;
 pub const TT_L1_CHAIN_CONSUMED_ADDR: u32 = TT_L1_CHAIN_ARRIVED_ADDR + 4;

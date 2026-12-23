@@ -11,7 +11,7 @@ line by line.
 | Model | Chips | Tiles |
 |---|---|---|
 | gpt-oss-20b | one Blackhole (`--chips 1`) | 96: 8 workers with 11 helpers each |
-| gpt-oss-20b or -120b | four Blackhole (`--chips 4`) | 96 a chip: 8 workers with 11 helpers each |
+| gpt-oss-20b or -120b | four Blackhole (`--chips 4`) | 88 a chip: 8 workers with 10 helpers each |
 
 Attention, the expert matvecs, norms and activations all run on the Tensix tiles; four-chip runs
 exchange activations over PCIe peer-to-peer, not through the host. The host tokenizes, samples, and
@@ -60,7 +60,8 @@ Then, from the tt-lab directory:
 The binary is `_out/tt-lab`; Rust is expected at `~/rust-1.100.1` (`--env RUST_PATH=DIR`
 overrides it). The default build targets x86-64-v3 (AVX2). On a host with AVX-512,
 `./make.py --env X86_64_V4=1 :build` loads the weights and runs the device proxy faster, with
-identical results.
+identical results. On riscv64 the build targets RVA23U64, as LLVM's `sifive-p870-d` (a
+superset at VLEN 128).
 
 ## Get the weights
 
@@ -95,12 +96,13 @@ of the reply, at `-n` tokens, or when the context is full. It prints prefill and
 the end. Without `--device` (or `--sim`), the same command runs the CPU reference instead, which is
 single-threaded and slow.
 
-`--device` takes the first one or four `/dev/tenstorrent` devices and needs them idle and to
-itself: it resets their RISCs and overwrites their memory. The KMD must support exclusive opens,
-`PIN_PAGES` and, for four chips, `MAP_PEER_BAR`; host DMA needs a translating IOMMU (or physically
-contiguous pages), and four chips need working PCIe peer-to-peer between them. If a run leaves
-a chip in a bad state, `_out/bh-reset reset` resets its Tensix tiles in under a second, much
-faster than `tt-smi -r` ([docs/tools.md](docs/tools.md)).
+`--device` takes the first one or four `/dev/tenstorrent` devices and needs them idle and to itself:
+it resets their RISCs and overwrites their memory. The KMD must support exclusive opens, `PIN_PAGES`
+and, for four chips, `MAP_PEER_BAR`. The host IOMMU must translate the chips' DMA (not off, not
+`iommu=pt`): without it, code on a Blackhole chip can read and write all host memory. Host DMA must
+be cache-coherent, and four chips need working PCIe peer-to-peer between them. If a run leaves a
+chip in a bad state, `_out/bh-reset reset` resets its Tensix tiles in under a second, much faster
+than `tt-smi -r` ([docs/tools.md](docs/tools.md)).
 
 To keep tt-lab off a Tensix column you don't trust, set `TTLAB_EXTRA_HARVEST` to comma-separated
 `DEVICE:COLUMN` pairs: DEVICE is the `/dev/tenstorrent` index (with `--sim`, the simulator's chip
@@ -271,9 +273,10 @@ see. So the firmware can change quickly, by people or agents, and stay checkable
 
 needs no model or hardware: the host's Rust tests (arithmetic, weight conversion, sampling, JSON,
 Harmony), the SFPU compiler, the router networks, and fwcheck on the firmware's cross-tile
-protocols. `./make.py :test-model` adds the tokenizer and Harmony checks and serve's HTTP handling
-(on the fake engine), against the 20b checkpoint's `config.json` and `tokenizer.json`
-(`--env GPT_OSS_TEST_CHECKPOINT=DIR` if they aren't in `~/models/gpt-oss-20b-hf`).
+protocols. fwcheck also needs Charon and the nightly Rust it runs on: see "Running it" in
+[docs/tools.md](docs/tools.md). `./make.py :test-model` adds the tokenizer and Harmony checks and
+serve's HTTP handling (on the fake engine), against the 20b checkpoint's `config.json` and
+`tokenizer.json` (`--env GPT_OSS_TEST_CHECKPOINT=DIR` if they aren't in `~/models/gpt-oss-20b-hf`).
 
 ## Security
 

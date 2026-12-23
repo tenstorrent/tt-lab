@@ -95,7 +95,7 @@ pub struct Mesh {
     pub shard_channels: [u32; PEERS],
     pub shard_endpoints: [u32; PEERS],
     pub worker_columns: [u32; MAX_CHIPS],
-    pub helper_columns: [[u32; TT_HELPERS as usize]; MAX_CHIPS],
+    pub helper_columns: [[u32; TT_MAX_HELPERS as usize]; MAX_CHIPS],
     /// Each chip's address of each chip's tile windows over PCIe.
     pub peer_bars: [[u64; MAX_CHIPS]; MAX_CHIPS],
 }
@@ -376,7 +376,7 @@ pub fn start_firmware(mesh: &Mesh, image: &[u8], resident: bool) {
     let scratch_end = (TT_L1_ARC_FW_SCRATCH_ADDR + TT_L1_ARC_FW_SCRATCH_SIZE) as usize;
     let counters = [0u32; TT_MAX_SHARDS as usize];
     let helper_words = [0u32; 2 + TT_HELPER_TASK_WORDS as usize];
-    let prefill_words = [0u32; (TT_PREFILL_TASK_WORDS + TT_HELPERS) as usize];
+    let prefill_words = [0u32; (TT_PREFILL_TASK_WORDS + TT_MAX_HELPERS) as usize];
     let chain_words = [0u32; 6];
     for tile in 0..tiles {
         let (shard, slot) = (tile % mesh.shards, tile / mesh.shards);

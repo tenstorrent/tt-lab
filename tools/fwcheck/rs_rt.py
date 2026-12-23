@@ -6,11 +6,8 @@
 import math
 import struct
 
-from rs_compile import (UNK, Unk, DataControl, Struct, EnumVal, Opt, NONE, PlaceRef, Cell, LRef, Slice, cp, M)
-
-
-class MatchError(Exception):
-    pass
+from rs_compile import (UNK, Unk, DataControl, Struct, EnumVal, Opt, NONE, PlaceRef, LRef, Slice, cp, M,
+                        f32_nearest)
 
 
 # More trips than any loop of the firmware makes (at most 384 in the scenarios; a 128K context's KV blocks are 8K): a
@@ -265,16 +262,17 @@ def tofloat(v):
     return float(v)
 
 
+def i2f32(v):
+    """An integer as f32."""
+    if isinstance(v, Unk):
+        return UNK
+    return f32_nearest(v)
+
+
 def f32_to_bits(v):
     if isinstance(v, Unk):
         return UNK
     return struct.unpack('<I', struct.pack('<f', v))[0]
-
-
-def f32_from_bits(v):
-    if isinstance(v, Unk):
-        return UNK
-    return struct.unpack('<f', struct.pack('<I', v))[0]
 
 
 def fminmax(a, b, which):
@@ -410,23 +408,6 @@ def iany(it, f, want):
     return not want
 
 
-def imap(it, f):
-    out = []
-    for x in it:
-        out.append((yield from call_value(f, x)))
-    return out
-
-
-def isum(it, t=None, site=None):
-    """An integer iterator's sum; with t (bits, signed), each partial sum checked as a debug build's (ovf)."""
-    total = 0
-    for x in it:
-        total += deref(x)
-        if t is not None:
-            total = ovf(total, t, site)
-    return total
-
-
 def ipow(b, e, bits, wrap):
     """`b.pow(e)` of a `bits`-bit type: modulo 2^bits when `wrap`, else exact, or 2^bits (out of range of every
     `bits`-bit type, for ovf) once |b| >= 2 and e > bits, without computing the power."""
@@ -478,11 +459,20 @@ def opt_unwrap_or(o, default):
     return default if o is NONE else o.v
 
 
-def make_tuple_struct(cls, *values):
-    o = object.__new__(cls)
-    for i, v in enumerate(values):
-        setattr(o, f'_{i}', v)
-    return o
+def discriminant(v):
+    """An enum value's discriminant, as MIR reads it: Option's None 0 and Some 1."""
+    if v is NONE:
+        return 0
+    if isinstance(v, Opt):
+        return 1
+    return v.d
+
+
+def inext(it):
+    """Iterator::next: Some(the next value) or None."""
+    for v in it:
+        return Opt(v)
+    return NONE
 
 
 # L1 records.
@@ -617,10 +607,6 @@ def opt_map_or_p(o, default, f):
 
 def iany_p(it, f, want):
     return _pure(iany(it, f, want))
-
-
-def imap_p(it, f):
-    return _pure(imap(it, f))
 
 
 def names():

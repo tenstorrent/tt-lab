@@ -421,7 +421,7 @@ pub mod noc {
     const CMD_BUF_OFFSET: u32 = 0x800;
 
     pub const CTRL_RD_NONPOSTED: u32 = 0x2090; // static VC 1
-    pub const CTRL_WR_NONPOSTED: u32 = 0x12;
+    pub const CTRL_WR_NONPOSTED: u32 = 0x2092; // static VC 1
     pub const CTRL_AT_POSTED: u32 = 0x01;
     pub const AT_INCR_GET: u32 = 0x107C; // NOC_AT_WRAP(31) | NOC_AT_INS_INCR_GET
     /// CMD_BUF_AVAIL when every command buffer's FIFO is empty: 16 free entries in each.

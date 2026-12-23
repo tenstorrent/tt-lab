@@ -14,7 +14,7 @@ Rust: rustfmt with the repo's rustfmt.toml (120 columns). Python: 4 spaces, line
 Keep dependencies minimal. No Python runtime dependency for the installed program, no frameworks, no compute libraries, and no hidden service layer.
 
 TT backend scope: BH only, gpt-oss-20b on one chip or either model on four chips over PCIe peer-to-peer,
-96 Tensix tiles a chip (eight workers with 11 helpers each), one BRISC per tile, host tokenizer,
+96 / 88 Tensix tiles a chip on one / four chips (eight workers with 11 / 10 helpers), one BRISC per tile, host tokenizer,
 `--hf` weights. Maintain the CPU path, host-side device proxy, `ttsim` path and silicon path as related
 pieces of the same backend. Simulator/device must bit-match the device proxy (a model of the device's
 arithmetic); the CPU model is the one reference, and `--device-proxy --check` measures the proxy's

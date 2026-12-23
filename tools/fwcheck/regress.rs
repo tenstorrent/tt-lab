@@ -106,7 +106,7 @@ mod p {
 }
 
 // iter().sum() wraps (overflow checks off); the checker's sum was unbounded. Was: mismatch.
-// rustc: 884763263182;
+// expect: refused 114 (rustc: 884763263182; outside the subset, which no firmware needs: Iterator::copied)
 mod p {
 
     pub fn fuzz_main() -> u64 {
@@ -118,7 +118,7 @@ mod p {
 }
 
 // A pure function using a closure adapter (any, map, from_fn, Option::map_or) compiled to a generator; its caller got a generator object. Was: crash.
-// rustc: 14;
+// expect: refused 125 (rustc: 14; outside the subset, which no firmware needs: Iterator::map)
 mod p {
     fn f(a: [u32; 3]) -> u32 {
         let b: [u32; 3] = core::array::from_fn(|i| a[i] * 2);
@@ -179,7 +179,7 @@ mod p {
 }
 
 // Untyped closure parameters (|&x| in map/any, |i| in from_fn) had no type, so ! on one crashed. Was: crash.
-// rustc: 72057593953911025;
+// expect: refused 187 (rustc: 72057593953911025; outside the subset, which no firmware needs: Iterator::map)
 mod p {
 
     pub fn fuzz_main() -> u64 {
@@ -333,8 +333,8 @@ mod p {
     }
 }
 
-// where clauses were skipped, so a generic T: Add was computed as u32. Now refused. Was: accepted-diff.
-// expect: refused 340
+// where clauses were skipped, so a generic T: Add was computed as u32. Now refused at the Add. Was: accepted-diff.
+// expect: refused 343
 mod p {
     fn xf<T>(a: T, b: T) -> T
     where
@@ -548,7 +548,7 @@ mod p {
 
 // An array repeat whose count is a const generic parameter (`[0u32; N]` in `fn f<const N: usize>`), line!(), and
 // .fill() on a local array. Was: refused (each).
-// rustc: 57203312;
+// expect: refused 567 (rustc: 57203312; outside the subset, which no firmware needs: slice fill)
 mod p {
 
     fn sum_n<const N: usize>(base: u32) -> u64 {
@@ -657,9 +657,9 @@ mod p {
     }
 }
 
-// A cfg name rustc sets from the build (debug_assertions) was taken as unset, whatever the build did. Now refused, as
-// are a cfg_attr applying a cfg and a cfg on a field, variant, parameter or as an inner attribute. Was: 7.
-// expect: refused 665
+// A cfg name rustc sets from the build (debug_assertions) was taken as unset, whatever the build did. The LLBC has
+// rustc's own: unset, as Charon builds every crate (rules.py) and the release builds do.
+// rustc: 7;
 mod p {
 
     #[cfg(debug_assertions)]
@@ -766,7 +766,7 @@ mod p {
 // With overflow checks, a sum panics when a partial sum overflows, even when the total would fit; it compared only
 // the total, and wrapped.
 // overflow-checks: on
-// rustc: PANIC;
+// expect: refused 772 (rustc: PANIC; outside the subset, which no firmware needs: Iterator::copied)
 mod p {
     fn s(a: [i8; 3]) -> i8 {
         a.iter().copied().sum()
@@ -794,5 +794,107 @@ mod p {
     }
     pub fn fuzz_main() -> u64 {
         f(5, 3, 1) as u64
+    }
+}
+
+// A shift of untyped literals is rustc's default, i32 (an arithmetic right shift); it was u32. Was: mismatch.
+// rustc: 18446744073709551615;
+mod p {
+    pub fn fuzz_main() -> u64 {
+        let s = 1 << 31;
+        (s >> 31) as u64
+    }
+}
+
+// An f32 literal is rounded once from its decimal text; through f64 it landed on the midpoint 1 + 2^-24 and rounded
+// to even, one bit low. Was: mismatch.
+// rustc: 1065353217;
+mod p {
+    pub fn fuzz_main() -> u64 {
+        1.0000000596046447753906250000001f32.to_bits() as u64
+    }
+}
+
+// An integer cast to f32 is rounded once; through f64, 2^60 + 2^36 + 1 landed on a midpoint and rounded to even, one
+// bit low. Was: mismatch.
+// rustc: 1568669697;
+mod p {
+    fn f(x: u64) -> f32 {
+        x as f32
+    }
+    pub fn fuzz_main() -> u64 {
+        f((1 << 60) + (1 << 36) + 1).to_bits() as u64
+    }
+}
+
+// A float literal past its type's range is a rustc error (overflowing_literals); it read as infinity. Now refused. Was:
+// accepted-diff.
+// expect: refused 835
+mod p {
+    pub fn fuzz_main() -> u64 {
+        1e39f32.to_bits() as u64
+    }
+}
+
+// An unsuffixed float `let` with no other constraint is f64 (rustc's default); it was f32, so the literal rounded to
+// f32 at once, 1 + 2^-23 instead of 1 after the cast. Was: mismatch (1065353217); the LLBC front end has rustc's types.
+// rustc: 1065353216;
+mod p {
+    pub fn fuzz_main() -> u64 {
+        let x = 1.0000000596046447753906250000001;
+        (x as f32).to_bits() as u64
+    }
+}
+
+// The .fill() case's other two subjects, which its refusal now stops first: an array repeat whose count is a const
+// generic parameter, and line!().
+// rustc: 86503300;
+mod p {
+    fn sum_n<const N: usize>(base: u32) -> u64 {
+        let mut v = [0u32; N];
+        for i in 0..N {
+            v[i] = base + i as u32;
+        }
+        let mut s = 0u64;
+        for x in v.iter() {
+            s += *x as u64;
+        }
+        s
+    }
+    pub fn fuzz_main() -> u64 {
+        sum_n::<3>(10) * 100 + (line!() as u64) * 100000
+    }
+}
+
+// A variant with fields took its index as its discriminant, not the one written (`A(u32) = 5`), so a match on it reached
+// no arm (undefined behavior). Was: panic.
+// rustc: 3;
+mod p {
+    #[repr(u8)]
+    enum E {
+        A(u32) = 5,
+        B = 7,
+    }
+    fn pick(n: u32) -> E {
+        if n > 0 { E::A(n) } else { E::B }
+    }
+    pub fn fuzz_main() -> u64 {
+        match pick(3) {
+            E::A(x) => x as u64,
+            E::B => 9,
+        }
+    }
+}
+
+// size_of an enum was 4 whatever rustc's layout; this one is a byte. Was: mismatch.
+// rustc: 1;
+mod p {
+    #[allow(dead_code)]
+    enum E {
+        A,
+        B,
+    }
+    pub fn fuzz_main() -> u64 {
+        core::mem::size_of::<E>() as u64
     }
 }
