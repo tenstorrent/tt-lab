@@ -151,6 +151,23 @@ from the emitted instructions, not from the allocator's view: a result that depe
 declared, or a write to a preserved one, fails the compilation, and the self-test checks them.
 Engine hazards and configuration beyond that are the caller's.
 
+## Router top-4 check (`tools/test_router_top4.py`)
+
+The router picks each token's top four experts with an SFPU network and a short BRISC merge
+(`router_top4_sfpu` in `src/fw/moe.rs`). For 128 experts, 16 SFPSWAPs and 4 SFPTRANSPs keep and sort
+the four largest of each column's sixteen logits, with their indices; for 32 experts, 3 swaps and 2
+transposes. BRISC then merges the eight sorted lists of four.
+
+The test replays the networks, written out op for op as `moe.rs` issues them (it doesn't read
+`moe.rs`), on a model of the SFPU's value and index registers, with SFPSWAP's rule for equal values
+(ties keep no index order). It checks every binary 16-element group (the zero-one principle), random
+signed and tied inputs, the BRISC merge, the 32-expert network with arbitrary data in the lanes it
+doesn't use, signed zeros and infinities (NaN is unspecified), the instruction counts, and that no
+single operation of the 128-expert network can be removed. `./make.py :test` runs it; by hand,
+`python3 tools/test_router_top4.py` prints nothing on a pass, and on a failure the assertion that
+tripped: a wrong top four or index, a changed instruction count, or an operation that can be
+removed.
+
 ## Cross-tile protocol check (`tools/fwcheck`)
 
 fwcheck checks the protocols between tiles, chips and the host: the command handshake, barriers and

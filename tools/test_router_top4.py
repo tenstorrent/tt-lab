@@ -1,6 +1,15 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+"""The router's top-4 SFPU networks (src/fw/moe.rs's router_top4_sfpu), checked as described in docs/tools.md
+("Router top-4 check").
+
+LRegs 0..3 hold values and 4..7 their indices, each register four subvectors of eight lanes (columns). swap's
+max_subvectors (0, 1, 2, 3), (0, 1) and (0, 2) are isa.rs's SWAP_MIN_MAX, SWAP_MIN01_MAX23 and SWAP_MIN02_MAX13. The
+128-input network sorts lists of four, then each bitonic half-merge keeps the top four of a group of eight or sixteen:
+a discarded value has four kept values of its own group at least as large, so it can't be in the global top four.
+"""
+
 import collections
 import itertools
 import math
